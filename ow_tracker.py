@@ -1,4 +1,5 @@
 import event_calendar as EC
+import time_utils as TU
 
 import discord
 from discord import app_commands
@@ -8,7 +9,6 @@ import os.path
 import pickle
 from datetime import date as date_cls, datetime, time, timedelta
 import logging
-import pytz
 import random
 import re
 import edit_distance
@@ -81,7 +81,7 @@ def get_pacific_date(dt):
     if dt is None:
         return None
     if getattr(dt, 'tzinfo', None) is not None:
-        return dt.astimezone(pytz.timezone("US/Pacific")).date()
+        return TU.to_tz(dt).date()
     return dt.date()
 
 
@@ -96,7 +96,7 @@ def parseDate(date_str, base_dt=None):
         return None, None, 'Invalid date format!'
 
     if base_dt is None:
-        base_dt = datetime.now(tz=pytz.timezone('US/Pacific'))
+        base_dt = TU.now()
 
     date_match = DATE_REGEX.match(date_str.strip())
     if date_match is None:
@@ -115,7 +115,7 @@ def parseDate(date_str, base_dt=None):
 
     try:
         parsed_date = date_cls(year, month, day)
-        parsed_dt = datetime.combine(parsed_date, base_dt.time(), pytz.timezone("US/Pacific"))
+        parsed_dt = TU.combine_in_tz(parsed_date, base_dt.time())
         return parsed_date, parsed_dt, None
     except ValueError:
         return None, None, 'Invalid date!'
@@ -815,7 +815,7 @@ class OwTrackerDiscordCommands(app_commands.Group):
         season = self.ow_tracker_manager.getSeason(interaction.user.id)
 
         # Get current time in PT or use the supplied date parameter.
-        dt = datetime.now(tz=pytz.timezone('US/Pacific'))
+        dt = TU.now()
         if date is not None:
             _, dt, err = parseDate(date, base_dt=dt)
             if err:
@@ -943,7 +943,7 @@ class OverwatchTrackerManager:
                 continue
             wt = owt.weekly_tracker
             if not hasattr(wt, 'current_week') or wt.current_week is None:
-                wt.current_week = SingleWeek(None, datetime.now(tz=pytz.timezone("US/Pacific")))
+                wt.current_week = SingleWeek(None, TU.now())
             if not hasattr(wt, 'previous_weeks') or wt.previous_weeks is None:
                 wt.previous_weeks = []
             for week in [wt.current_week] + wt.previous_weeks:
@@ -1122,7 +1122,7 @@ class OverwatchTrackerManager:
             msg += f'\nStatus: {status_statement}'
 
             # Advance to to the next week if it is tuesday
-            now = datetime.now(pytz.timezone('US/Pacific'))
+            now = TU.now()
             if now.weekday() == 1:
                 msg += '\n\nThe week is now over, good luck for the next week!'
                 try:
@@ -1149,21 +1149,14 @@ class OverwatchTrackerManager:
         return EC.Event(self.getNextWeeklyGoalEventTime(), self.upateWeeklyChallenge)
 
     def getNextWeeklyGoalEventTime(self, everyday = True):
-        now = datetime.now(pytz.timezone('US/Pacific'))
-        pt = time(hour=8, tzinfo=pytz.timezone('US/Pacific'))
+        now = TU.now()
 
         if everyday:
             # Run the event on the next day.
-            pd = 1
+            et = TU.next_daily_time(hour=8, reference_dt=now, include_today=False)
         else:
-            # If everyday is False, then post on the next tuesday.
-            #  Advance to the next tuesday
-            # weekday returns Monday to Sunday as 0 to 6.
-            pd = 1 - now.weekday()
-            if pd < 0 or (pd == 0 and now.time() >= time(hour=7, minute=45, tzinfo=pytz.timezone('US/Pacific'))): # This is purposefully 15 minutes before pt.
-                pd += 7
-
-        et = datetime.combine((now + timedelta(days=pd)).date(), pt, pytz.timezone("US/Pacific"))
+            # If everyday is False, then post on the next Tuesday (with a 15-minute cutoff buffer at 7:45 AM).
+            et = TU.next_weekday_time(weekday=1, hour=8, reference_dt=now, buffer_minutes=15)
 
         logging.info('getNextWeeklyGoalEventTime(): now = %s, et = %s', now.isoformat(), et.isoformat())
         return et
@@ -1444,11 +1437,10 @@ class OverwatchTracker:
             prev_date = game.datetime
 
         rv = []
-        tz = pytz.timezone("US/Pacific")
-        todays_cutoff = datetime.combine(date_cls.today(), time(hour=6, minute=0),
-                                         tz)
-        cutoff_day = todays_cutoff - timedelta(
-            days=num_days - (1 if datetime.now(tz=tz) >= todays_cutoff else 0))
+        now_pt = TU.now()
+        todays_cutoff = TU.combine_in_tz(now_pt.date(), time(hour=6, minute=0))
+        days_back = num_days - (1 if now_pt >= todays_cutoff else 0)
+        cutoff_day = TU.combine_in_tz(now_pt.date() - timedelta(days=days_back), time(hour=6, minute=0))
 
         logging.info('todays_cutoff: %s, cutoff_day: %s', str(todays_cutoff),
                      str(cutoff_day))
@@ -1479,8 +1471,8 @@ class OverwatchGame:
         self.heroes = [(hero, weight)]
 
         # Date is now deprecated!
-        self.date = date_cls.today()
-        self.datetime = datetime.now(tz=pytz.timezone('US/Pacific'))
+        self.datetime = TU.now()
+        self.date = self.datetime.date()
         logging.info('Created game with datetime: %s', str(self.datetime))
 
     def heroList(self):
@@ -1533,7 +1525,7 @@ class StadiumGame:
 
 class WeeklyTracker:
     def __init__(self, goal = None):
-        self.current_week = SingleWeek(goal, datetime.now(tz=pytz.timezone("US/Pacific")))
+        self.current_week = SingleWeek(goal, TU.now())
         self.previous_weeks = []
 
     def getWeekForDate(self, target_date):
@@ -1560,7 +1552,7 @@ class WeeklyTracker:
             if w.end is not None:
                 end_date = get_pacific_date(w.end)
             else:
-                start_dt = w.start.astimezone(pytz.timezone("US/Pacific")) if getattr(w.start, 'tzinfo', None) else pytz.timezone("US/Pacific").localize(w.start)
+                start_dt = TU.to_tz(w.start)
                 for pd in range(1, 8):
                     candidate = start_dt + timedelta(days=pd)
                     if candidate.weekday() == 1:
@@ -1607,7 +1599,7 @@ class WeeklyTracker:
 
     def getCurrentWeek(self):
         if not hasattr(self, 'current_week') or self.current_week is None:
-            self.current_week = SingleWeek(None, datetime.now(tz=pytz.timezone("US/Pacific")))
+            self.current_week = SingleWeek(None, TU.now())
         return self.current_week
 
     def getPreviousWeeks(self):
@@ -1650,7 +1642,7 @@ class WeeklyTracker:
     def advanceWeek(self):
         # Log current state before advancing week
         logging.info('Starting advanceWeek')
-        t = datetime.now(tz=pytz.timezone("US/Pacific"))
+        t = TU.now()
 
         if not hasattr(self, 'previous_weeks') or self.previous_weeks is None:
             self.previous_weeks = []
@@ -1724,8 +1716,9 @@ class WeeklyTracker:
             all_games = [g for g in all_games if start_datetime <= g.datetime]
         while True:
             # Calculate the next end time. Try adding some number of days (start at one, go up to 7) until end_datetime is a Tuesday
-            for pd in range(1,8):
-                end_datetime = datetime.combine((start_datetime + timedelta(days=pd)).date(), time(hour=8, tzinfo=pytz.timezone('US/Pacific')), pytz.timezone("US/Pacific"))
+            start_date_pt = TU.to_tz(start_datetime).date()
+            for pd in range(1, 8):
+                end_datetime = TU.combine_in_tz(start_date_pt + timedelta(days=pd), time(hour=8))
                 if end_datetime.weekday() == 1:
                     break
             print(f'Constructing a week from {start_datetime.isoformat()} to {end_datetime.isoformat()}')
@@ -1766,7 +1759,7 @@ class WeeklyTracker:
             this_week = SingleWeek(this_goal, start_datetime, end_datetime, this_games, skipped=was_skipped)
 
             # Add to previous weeks, if the end of the week has passed, instead set it to current week
-            if end_datetime < datetime.now(tz=pytz.timezone('US/Pacific')):
+            if end_datetime < TU.now():
                 print(f'Adding week to previous weeks: start={this_week.start.isoformat()}, end={this_week.end.isoformat()}, goal={this_week.goal}, num_games={len(this_week.games)}\n\n')
                 new_previous_weeks.append(this_week)
                 start_datetime = end_datetime
@@ -2005,7 +1998,7 @@ class HeroChallengeDiscordCommands(app_commands.Group):
             date: typing.Optional[str]=None):
         if date is None:
             # Use today as default.
-            target_date = datetime.now(tz=pytz.timezone('US/Pacific')).date()
+            target_date = TU.today()
         else:
             # Otherwise parse date.
             target_date, _, err = parseDate(date)

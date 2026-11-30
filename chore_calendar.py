@@ -1,10 +1,10 @@
 import event_calendar as EC
+import time_utils as TU
 
 import asyncio
 import discord
 from discord import app_commands
 from datetime import date, datetime, time, timedelta
-import pytz
 import calendar
 import os.path
 import pickle
@@ -114,7 +114,7 @@ class ChoreCalendarDiscordCommands(app_commands.Group):
         year = date_match.group('year')
 
         start_date = None
-        today = datetime.now(pytz.timezone('US/Pacific')).date()
+        today = TU.today()
         if year is not None:
             year = int(year)
             if year < 100:
@@ -407,7 +407,7 @@ class ChoreCalendar:
         self._loadChores()
 
         # Details about when and where to post
-        self.post_time = time(hour=8, tzinfo=pytz.timezone('US/Pacific'))
+        self.post_time = time(hour=8)
         self.channel = None
         self.chore_channel_filename = CHORE_CHANNEL_FILENAME
         self._loadChannel()
@@ -454,7 +454,7 @@ class ChoreCalendar:
             print('Starting update_last_post for saved chores.')
             cur_date = min(chore.start_date for _, chore in loaded_chores.items()) - timedelta(days=1)
 
-            today = datetime.now(pytz.timezone('US/Pacific')).date()
+            today = TU.today()
             while cur_date <= today:  # This assumes that this is after the usual post time (9 am).
                 
                 for _, chore in loaded_chores.items():
@@ -534,7 +534,7 @@ class ChoreCalendar:
         async with self.chores_lock:
             new_chores = []
             pending_chores = []
-            today = datetime.now(pytz.timezone('US/Pacific')).date()
+            today = TU.today()
             for _, chore in self.chores.items():
                 if chore.shouldPost(today):
                     new_chores.append(chore)
@@ -580,9 +580,12 @@ class ChoreCalendar:
             await message.add_reaction(emote)
 
     def getPostTimeForTomorrow(self):
-        return datetime.combine(
-            datetime.now(pytz.timezone('US/Pacific')).date() +
-            timedelta(days=1), self.post_time)
+        return TU.next_daily_time(
+            hour=self.post_time.hour,
+            minute=self.post_time.minute,
+            second=self.post_time.second,
+            include_today=False,
+        )
 
     def createEventForTomorrow(self):
         return EC.Event(self.getPostTimeForTomorrow(), self.postDailyUpdate)

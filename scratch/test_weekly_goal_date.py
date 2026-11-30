@@ -23,7 +23,8 @@ def test_parse_date():
     assert err1 is None, f"Unexpected error: {err1}"
     assert d1 == date(current_year, 8, 11)
     assert dt1.date() == date(current_year, 8, 11)
-    assert dt1.tzinfo == tz
+    assert dt1.tzinfo.zone == tz.zone
+    assert dt1.utcoffset() == timedelta(hours=-7)
 
     # Test MM/DD/YYYY
     d2, dt2, err2 = parseDate("08/11/2026")

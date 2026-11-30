@@ -2,6 +2,7 @@ from discord.ext import commands, tasks
 import asyncio
 from datetime import datetime
 import heapq
+import itertools
 import pytz
 
 
@@ -19,6 +20,7 @@ class EventCalendar(commands.Cog):
     def __init__(self, discord_client):
         self.discord_client = discord_client
         self.events = []
+        self._event_counter = itertools.count()
         self.lock = asyncio.Lock()
 
     def start(self):
@@ -29,7 +31,7 @@ class EventCalendar(commands.Cog):
             self.addEvent(event)
 
     def addEvent(self, event):
-        heapq.heappush(self.events, (event.datetime, event))
+        heapq.heappush(self.events, (event.datetime, next(self._event_counter), event))
 
     def cog_unload(self):
         self.checkEventCalendar.cancel()
@@ -40,7 +42,7 @@ class EventCalendar(commands.Cog):
             async with self.lock:
                 now = datetime.now(tz=pytz.timezone('US/Pacific'))
                 while len(self.events) > 0 and now > self.events[0][0]:
-                    _, event = heapq.heappop(self.events)
+                    _, _, event = heapq.heappop(self.events)
                     new_event = await event.callback()
                     if new_event is not None:
                         self.addEvent(new_event)

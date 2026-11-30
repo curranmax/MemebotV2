@@ -7,6 +7,7 @@ replit.nix
 pyproject.toml
 poetry.lock
 *.pickle
+*.pkl
 data/custom_commands.txt
 dev.nix
 settings.json

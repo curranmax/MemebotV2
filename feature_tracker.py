@@ -64,6 +64,7 @@ class FeatureTracker:
                 'twitch_checker',
                 'custom_commands',
                 'database',
+                'hockey_calendar',
             ],
         }
 
