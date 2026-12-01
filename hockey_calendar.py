@@ -2,13 +2,13 @@
 # Post 10 minutes before a game, check google calendar to confirm the game hasn't changed. If its happening, post reminder + link (if available).
 
 import event_calendar as EC
+import pwhl_api
 import time_utils as TU
 
 import discord
 from discord import app_commands
 import os
 import pickle
-import json
 from datetime import datetime, timedelta
 import logging
 import asyncio
@@ -21,9 +21,6 @@ import xml.etree.ElementTree as ET
 
 
 PWHL_YOUTUBE_RSS_URL = 'https://www.youtube.com/feeds/videos.xml?channel_id=UCNKUkQV2R0JKakyE1vuC1lQ'
-PWHL_HOCKEYTECH_BASE_URL = 'https://lscluster.hockeytech.com/feed/index.php'
-PWHL_HOCKEYTECH_KEY = '446521baf8c38984'
-PWHL_HOCKEYTECH_CLIENT_CODE = 'pwhl'
 
 PWHL_TEAMS = {
     'boston': ('bos', 'boston', 'fleet'),
@@ -294,52 +291,8 @@ def find_pwhl_youtube_link_from_rss(xml_data: bytes, summary: str, game_date: da
     return best_match
 
 
-def _hockeytech_get_json(query: str, timeout: int = 10):
-    url = f'{PWHL_HOCKEYTECH_BASE_URL}?key={PWHL_HOCKEYTECH_KEY}&client_code={PWHL_HOCKEYTECH_CLIENT_CODE}&fmt=json&{query}'
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw = response.read().decode('utf-8').strip()
-    if raw.startswith('(') and raw.endswith(')'):
-        raw = raw[1:-1]
-    return json.loads(raw)
-
-
-def _get_current_pwhl_regular_season_id(today_date=None) -> str | None:
-    data = _hockeytech_get_json('feed=modulekit&view=seasons')
-    seasons = data.get('SiteKit', {}).get('Seasons', [])
-    regular_seasons = [s for s in seasons if str(s.get('career')) == '1' and str(s.get('playoff')) == '0']
-    if not regular_seasons:
-        return seasons[0].get('season_id') if seasons else None
-
-    today_iso = (today_date or TU.today()).isoformat()
-    for s in regular_seasons:
-        start_d = s.get('start_date') or ''
-        end_d = s.get('end_date') or ''
-        if start_d and end_d and start_d <= today_iso <= end_d:
-            return str(s['season_id'])
-
-    return str(regular_seasons[0]['season_id'])
-
-
 def fetch_pwhl_standings(season_id: str | None = None, today_date=None) -> list[dict]:
-    if season_id is None:
-        season_id = _get_current_pwhl_regular_season_id(today_date=today_date)
-    if not season_id:
-        return []
-
-    data = _hockeytech_get_json(
-        f'feed=statviewfeed&view=teams&groupTeamsBy=division&context=overall&site_id=0&season={season_id}&special=false&league_id=1&lang=en'
-    )
-    if not data or not isinstance(data, list):
-        return []
-
-    rows = []
-    for section in data[0].get('sections', []):
-        for item in section.get('data', []):
-            row = item.get('row')
-            if isinstance(row, dict) and row.get('name'):
-                rows.append(row)
-    return rows
+    return pwhl_api.fetch_standings(season_id=season_id, today_date=today_date)
 
 
 def format_pwhl_standings_table(rows: list[dict]) -> str:

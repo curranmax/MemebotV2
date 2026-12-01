@@ -27,6 +27,7 @@ class FeatureTracker:
                                  action='store_true')
         self.parser.add_argument('-d', '--database', action='store_true')
         self.parser.add_argument('-hc', '--hockey_calendar', action='store_true')
+        self.parser.add_argument('-fp', '--fantasy_pwhl', action='store_true')
 
         # Switches for for feature groups
         self.parser.add_argument('-mb', '--memebot', action='store_true')
@@ -49,6 +50,7 @@ class FeatureTracker:
             ],
             'hockeybot': [
                 'hockey_calendar',
+                'fantasy_pwhl',
             ],
             'weatherman': [
                 'twitch_checker',
@@ -65,6 +67,7 @@ class FeatureTracker:
                 'custom_commands',
                 'database',
                 'hockey_calendar',
+                'fantasy_pwhl',
             ],
         }
 

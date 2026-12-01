@@ -9,6 +9,7 @@ import chore_calendar
 import custom_commands
 import database
 import hockey_calendar
+import fantasy_pwhl
 
 import discord
 from discord import app_commands
@@ -126,6 +127,11 @@ class CustomDiscordClient(discord.Client):
         if self.feature_tracker is not None and self.feature_tracker.isEnabled('hockey_calendar'):
             self.hockey_calendar = hockey_calendar.HockeyCalendarManager(discord_client=self, event_calendar=self.getOrCreateEventCalendar())
             for command_group in self.hockey_calendar.getDiscordCommands():
+                self.command_tree.add_command(command_group, guilds=self.command_guilds)
+
+        if self.feature_tracker is not None and self.feature_tracker.isEnabled('fantasy_pwhl'):
+            self.fantasy_pwhl = fantasy_pwhl.FantasyPwhlManager(discord_client=self, event_calendar=self.getOrCreateEventCalendar())
+            for command_group in self.fantasy_pwhl.getDiscordCommands():
                 self.command_tree.add_command(command_group, guilds=self.command_guilds)
 
     def getOrCreateEventCalendar(self):
