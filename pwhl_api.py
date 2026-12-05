@@ -215,16 +215,38 @@ def fetch_all_rosters(
 
     teams = fetch_teams(season_id=season_id)
     players: dict[str, dict] = {}
+    failed_teams: list[str] = []
+
+    def _fetch_team_with_retry(tid: str, sid: str, tcode: str) -> list[dict] | None:
+        for attempt in range(2):
+            try:
+                return fetch_team_roster(tid, sid, team_code=tcode)
+            except Exception:
+                if attempt == 0:
+                    logger.warning(
+                        'pwhl_api.fetch_all_rosters(): transient failure fetching team_id=%s (%s) season_id=%s; retrying',
+                        tid, tcode, sid,
+                    )
+                else:
+                    logger.exception(
+                        'pwhl_api.fetch_all_rosters(): failed fetching team_id=%s (%s) season_id=%s after retry',
+                        tid, tcode, sid,
+                    )
+        return None
 
     for team in teams:
         tid = str(team.get('id', ''))
         tcode = str(team.get('code', '')).strip()
         if not tid:
             continue
-        for p in fetch_team_roster(tid, roster_season_id, team_code=tcode):
+        team_players = _fetch_team_with_retry(tid, roster_season_id, tcode)
+        if team_players is None:
+            failed_teams.append(tid)
+            continue
+        for p in team_players:
             players[p['player_id']] = p
 
-    if not players and allow_preseason_fallback:
+    if not players and not failed_teams and allow_preseason_fallback:
         pre_id = get_latest_preseason_id(seasons=seasons)
         if pre_id and pre_id != season_id:
             logger.warning(
@@ -240,7 +262,11 @@ def fetch_all_rosters(
                 tcode = str(team.get('code', '')).strip()
                 if not tid:
                     continue
-                for p in fetch_team_roster(tid, pre_id, team_code=tcode):
+                team_players = _fetch_team_with_retry(tid, pre_id, tcode)
+                if team_players is None:
+                    failed_teams.append(tid)
+                    continue
+                for p in team_players:
                     players[p['player_id']] = p
 
     pos_counts = {'F': 0, 'D': 0, 'G': 0}
@@ -254,6 +280,7 @@ def fetch_all_rosters(
         'team_count': len(teams),
         'player_count': len(players),
         'position_counts': pos_counts,
+        'failed_teams': failed_teams,
         'fetched_at': TU.now().isoformat(),
     }
     logger.info('pwhl_api.fetch_all_rosters(): summary=%s', meta)

@@ -249,6 +249,8 @@ class FantasyPwhlManager:
 
         # Scheduler deduplication state
         self.daily_task_scheduled = False
+        self._startup_refresh_queued = False
+        self._refresh_lock: asyncio.Lock | None = None
         self.lock_generation = 0
         self.scheduled_lock_iso: str | None = None
 
@@ -258,6 +260,8 @@ class FantasyPwhlManager:
 
         if self.channel_id is not None:
             self.start_scheduled_tasks()
+        elif not self.players or not self.schedule:
+            self._queue_startup_refresh()
 
     # -----------------------------------------------------------------------
     # Persistence
@@ -347,6 +351,11 @@ class FantasyPwhlManager:
         schedule = self.api.fetch_schedule(season_id=meta.get('season_id'), today_date=ref_date)
 
         if players:
+            failed_teams = set(meta.get('failed_teams') or [])
+            if failed_teams and self.players:
+                for pid, old_p in self.players.items():
+                    if str(old_p.get('team_id')) in failed_teams and pid not in players:
+                        players[pid] = old_p
             self.players = players
             self.player_cache_meta = meta
         if schedule:
@@ -365,6 +374,41 @@ class FantasyPwhlManager:
     async def refresh_rosters_and_schedule(self, today_date: date | None = None):
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: self.refresh_rosters_and_schedule_sync(today_date=today_date))
+
+    def _get_refresh_lock(self) -> asyncio.Lock:
+        if self._refresh_lock is None:
+            self._refresh_lock = asyncio.Lock()
+        return self._refresh_lock
+
+    async def ensure_cache_loaded(self) -> bool:
+        """Ensure player roster and schedule caches are populated; returns True if ready."""
+        if self.players and self.schedule:
+            return True
+        async with self._get_refresh_lock():
+            if self.players and self.schedule:
+                return True
+            try:
+                await self.refresh_rosters_and_schedule()
+                self._schedule_pending_lock_if_needed()
+            except Exception:
+                logger.exception('fantasy_pwhl.ensure_cache_loaded(): failed on-demand roster/schedule refresh')
+                return False
+        return bool(self.players and self.schedule)
+
+    async def force_refresh_cache(self) -> tuple[bool, str]:
+        """Force a fresh roster & schedule fetch from the PWHL API and return `(ok, summary_msg)`."""
+        async with self._get_refresh_lock():
+            try:
+                await self.refresh_rosters_and_schedule()
+                self._schedule_pending_lock_if_needed()
+            except Exception as e:
+                logger.exception('fantasy_pwhl.force_refresh_cache(): forced refresh failed')
+                return (
+                    False,
+                    f'⚠️ Failed to refresh the PWHL cache (`{type(e).__name__}: {e}`).\n\n'
+                    + self.format_cache_status_message(header='Fantasy PWHL — Current Cache Status'),
+                )
+        return True, self.format_cache_status_message(header='Fantasy PWHL — Cache Refresh Complete')
 
     def _games_in_week(self, week_start: date) -> list[dict]:
         week_end = week_start + timedelta(days=6)
@@ -396,7 +440,7 @@ class FantasyPwhlManager:
     def find_next_active_week_start(self, from_week_start: date) -> date | None:
         """Find the earliest Fri-Thu week >= from_week_start that has >= 1 scheduled PWHL game."""
         if not self.schedule:
-            return from_week_start
+            return None
 
         last_game_date = max(date.fromisoformat(g['date_pt']) for g in self.schedule)
         candidate = from_week_start
@@ -529,8 +573,18 @@ class FantasyPwhlManager:
             for uid in self.users:
                 if uid not in rec['lineups']:
                     rec['lineups'][uid], _ = self._build_carryover_lineup(uid, existing)
-            self.pending_week_key = existing
+            if self.pending_week_key != existing or (
+                self.players and not any(self.eligible_players_by_pos.values())
+            ):
+                self.rebuild_eligible_cache()
+            else:
+                self.pending_week_key = existing
             return existing
+
+        if not self.schedule:
+            logger.info('fantasy_pwhl.ensure_pending_week(): schedule cache empty; deferring pending week creation')
+            self.pending_week_key = None
+            return None
 
         ref_now = now or TU.now()
         this_fri = get_friday_week_start(ref_now.date())
@@ -583,6 +637,7 @@ class FantasyPwhlManager:
         }
         self.pending_week_key = week_key
         self.save_state()
+        self.rebuild_eligible_cache()
         logger.info(
             'fantasy_pwhl.ensure_pending_week(): created pending week #%d (%s to %s) lock=%s scoring=%s',
             self.weeks[week_key]['week_number'], week_key, self.weeks[week_key]['end_date'],
@@ -693,18 +748,111 @@ class FantasyPwhlManager:
 
         return pending_key, None
 
+    @staticmethod
+    def _matches_player_query(label: str, query: str) -> bool:
+        q_raw = query.strip().lower()
+        if not q_raw:
+            return True
+        if q_raw in label.lower():
+            return True
+        q_norm = HC._normalize_text(query)
+        return bool(q_norm) and q_norm in HC._normalize_text(label)
+
+    def resolve_player_id(self, query: str) -> tuple[str | None, str | None]:
+        """Resolve a player_id, autocomplete label, or player name to a cached player_id."""
+        raw = str(query).strip()
+        if raw in self.players:
+            return raw, None
+
+        if not self.players:
+            return None, 'The PWHL roster cache is currently empty. Please try again in a moment.'
+
+        raw_lower = raw.lower()
+        norm = HC._normalize_text(raw)
+        if not norm:
+            return None, 'Player not found in the current roster cache.'
+
+        label_matches: list[dict] = []
+        name_matches: list[dict] = []
+        for p in self.players.values():
+            pos = p.get('position_group', 'F')
+            tcode = p.get('team_code', '')
+            label_full = f"{p['name']} ({tcode}) [{pos}]"
+            label_short = f"{p['name']} ({tcode})"
+            if (
+                raw_lower in (label_full.lower(), label_short.lower())
+                or norm in (HC._normalize_text(label_full), HC._normalize_text(label_short))
+            ):
+                label_matches.append(p)
+            elif p['name'].strip().lower() == raw_lower or HC._normalize_text(p['name']) == norm:
+                name_matches.append(p)
+
+        matches = label_matches or name_matches
+        if len(matches) == 1:
+            return matches[0]['player_id'], None
+        if len(matches) > 1:
+            opts = ', '.join(
+                f"{p['name']} ({p['team_code']}) [{p.get('position_group', 'F')}]"
+                for p in sorted(matches, key=lambda x: (x['name'].lower(), x['team_code']))[:5]
+            )
+            return None, f'Multiple players matched `{raw}`: {opts}. Please select one from autocomplete.'
+
+        return None, 'Player not found in the current roster cache.'
+
+    def _resolve_lineup_player(
+        self,
+        lineup: dict[str, list[str]],
+        query: str,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve a player_id, label, or name against players currently in `lineup`."""
+        raw = str(query).strip()
+        for pos, bucket in POSITION_KEYS.items():
+            if raw in lineup.get(bucket, []):
+                return raw, pos, bucket
+
+        raw_lower = raw.lower()
+        norm = HC._normalize_text(raw)
+        if not norm:
+            return None, None, None
+
+        matches: list[tuple[str, str, str]] = []
+        for pos, bucket in POSITION_KEYS.items():
+            for pid in lineup.get(bucket, []):
+                p = self.players.get(pid)
+                if not p:
+                    continue
+                tcode = p.get('team_code', '')
+                label_full = f"{p['name']} ({tcode}) [{pos}]"
+                label_short = f"{p['name']} ({tcode})"
+                if (
+                    raw_lower in (p['name'].strip().lower(), label_full.lower(), label_short.lower())
+                    or norm in (
+                        HC._normalize_text(p['name']),
+                        HC._normalize_text(label_full),
+                        HC._normalize_text(label_short),
+                    )
+                ):
+                    matches.append((pid, pos, bucket))
+
+        if len(matches) == 1:
+            return matches[0]
+        return None, None, None
+
     def add_player(self, user_id: int, player_id: str) -> tuple[bool, str]:
         uid = str(user_id)
-        pid = str(player_id)
         pending_key, err = self._validate_mutation_context(user_id)
         if err:
-            logger.warning('fantasy_pwhl.add_player(): rejected user=%s pid=%s reason=%s', uid, pid, err)
+            logger.warning('fantasy_pwhl.add_player(): rejected user=%s pid=%s reason=%s', uid, player_id, err)
             return False, err
 
-        player = self.players.get(pid)
-        if not player:
-            logger.warning('fantasy_pwhl.add_player(): unknown player_id=%s user=%s', pid, uid)
-            return False, 'Player not found in the current roster cache.'
+        pid, resolve_err = self.resolve_player_id(player_id)
+        if not pid:
+            logger.warning(
+                'fantasy_pwhl.add_player(): unknown player_id=%r user=%s (cache_size=%d)',
+                player_id, uid, len(self.players),
+            )
+            return False, resolve_err or 'Player not found in the current roster cache.'
+        player = self.players[pid]
 
         week = self.weeks[pending_key]
         lineup = week['lineups'][uid]
@@ -743,25 +891,19 @@ class FantasyPwhlManager:
 
     def remove_player(self, user_id: int, player_id: str) -> tuple[bool, str]:
         uid = str(user_id)
-        pid = str(player_id)
         pending_key, err = self._validate_mutation_context(user_id)
         if err:
-            logger.warning('fantasy_pwhl.remove_player(): rejected user=%s pid=%s reason=%s', uid, pid, err)
+            logger.warning('fantasy_pwhl.remove_player(): rejected user=%s pid=%s reason=%s', uid, player_id, err)
             return False, err
 
         week = self.weeks[pending_key]
         lineup = week['lineups'][uid]
         before = {k: list(v) for k, v in lineup.items()}
 
-        removed_bucket = None
-        for bucket in ('forwards', 'defense', 'goalie'):
-            if pid in lineup[bucket]:
-                lineup[bucket].remove(pid)
-                removed_bucket = bucket
-                break
-
-        if not removed_bucket:
+        pid, _, removed_bucket = self._resolve_lineup_player(lineup, player_id)
+        if not removed_bucket or not pid:
             return False, 'That player is not in your pending lineup.'
+        lineup[removed_bucket].remove(pid)
 
         self.save_state()
         pname = self._player_display(pid)
@@ -773,31 +915,27 @@ class FantasyPwhlManager:
 
     def swap_player(self, user_id: int, remove_pid: str, add_pid: str) -> tuple[bool, str]:
         uid = str(user_id)
-        r_pid = str(remove_pid)
-        a_pid = str(add_pid)
         pending_key, err = self._validate_mutation_context(user_id)
         if err:
-            logger.warning('fantasy_pwhl.swap_player(): rejected user=%s remove=%s add=%s reason=%s', uid, r_pid, a_pid, err)
+            logger.warning('fantasy_pwhl.swap_player(): rejected user=%s remove=%s add=%s reason=%s', uid, remove_pid, add_pid, err)
             return False, err
 
         week = self.weeks[pending_key]
         lineup = week['lineups'][uid]
         before = {k: list(v) for k, v in lineup.items()}
 
-        remove_pos = None
-        remove_bucket = None
-        for pos, bucket in POSITION_KEYS.items():
-            if r_pid in lineup[bucket]:
-                remove_pos = pos
-                remove_bucket = bucket
-                break
-
-        if not remove_bucket:
+        r_pid, remove_pos, remove_bucket = self._resolve_lineup_player(lineup, remove_pid)
+        if not remove_bucket or not r_pid:
             return False, 'The player to remove is not in your pending lineup.'
 
-        add_player = self.players.get(a_pid)
-        if not add_player:
+        a_pid, resolve_err = self.resolve_player_id(add_pid)
+        if not a_pid:
+            if not self.players:
+                return False, resolve_err or 'The PWHL roster cache is currently empty. Please try again in a moment.'
+            if resolve_err and resolve_err.startswith('Multiple players matched'):
+                return False, resolve_err
             return False, 'Replacement player not found in the current roster cache.'
+        add_player = self.players[a_pid]
 
         if add_player['position_group'] != remove_pos:
             return False, (
@@ -833,16 +971,23 @@ class FantasyPwhlManager:
     # Autocomplete Helpers (In-Memory, Fast)
     # -----------------------------------------------------------------------
 
+    def _ensure_eligible_cache_ready(self, pending_key: str):
+        if self.players and (
+            self.pending_week_key != pending_key
+            or not any(self.eligible_players_by_pos.values())
+        ):
+            self.rebuild_eligible_cache()
+
     def get_add_autocomplete_candidates(self, user_id: int, query: str = '') -> list[dict]:
         uid = str(user_id)
         pending_key = self.get_pending_week_key()
         if not pending_key or uid not in self.users:
             return []
+        self._ensure_eligible_cache_ready(pending_key)
 
         lineup = self.weeks[pending_key]['lineups'].get(uid, empty_lineup())
         existing = lineup_player_ids(lineup)
         cooldown = self.get_cooldown_players(uid, pending_key)
-        q = query.strip().lower()
 
         candidates = []
         for pos, limit in POSITION_LIMITS.items():
@@ -854,7 +999,7 @@ class FantasyPwhlManager:
                 if pid in existing or pid in cooldown:
                     continue
                 label = f"{p['name']} ({p['team_code']}) [{pos}]"
-                if not q or q in label.lower():
+                if self._matches_player_query(label, query):
                     candidates.append(p)
 
         candidates.sort(key=lambda p: (p['name'].lower(), p['team_code']))
@@ -867,13 +1012,12 @@ class FantasyPwhlManager:
             return []
 
         lineup = self.weeks[pending_key]['lineups'].get(uid, empty_lineup())
-        q = query.strip().lower()
         results = []
         for pos, bucket in POSITION_KEYS.items():
             for pid in lineup.get(bucket, []):
                 p = self.players.get(pid, {'player_id': pid, 'name': f'Player {pid}', 'team_code': '???', 'position_group': pos})
                 label = f"{p['name']} ({p['team_code']}) [{pos}]"
-                if not q or q in label.lower():
+                if self._matches_player_query(label, query):
                     results.append(p)
         results.sort(key=lambda p: (p['position_group'], p['name'].lower()))
         return results[:AUTOCOMPLETE_LIMIT]
@@ -888,21 +1032,18 @@ class FantasyPwhlManager:
         pending_key = self.get_pending_week_key()
         if not pending_key or uid not in self.users:
             return []
+        self._ensure_eligible_cache_ready(pending_key)
 
         lineup = self.weeks[pending_key]['lineups'].get(uid, empty_lineup())
         target_pos = None
         if remove_pid:
-            for pos, bucket in POSITION_KEYS.items():
-                if str(remove_pid) in lineup.get(bucket, []):
-                    target_pos = pos
-                    break
+            _, target_pos, _ = self._resolve_lineup_player(lineup, remove_pid)
 
         if target_pos is None:
             return self.get_add_autocomplete_candidates(user_id, query=query)
 
         existing = lineup_player_ids(lineup)
         cooldown = self.get_cooldown_players(uid, pending_key)
-        q = query.strip().lower()
 
         candidates = []
         for p in self.eligible_players_by_pos.get(target_pos, []):
@@ -910,17 +1051,16 @@ class FantasyPwhlManager:
             if pid in existing or pid in cooldown:
                 continue
             label = f"{p['name']} ({p['team_code']}) [{target_pos}]"
-            if not q or q in label.lower():
+            if self._matches_player_query(label, query):
                 candidates.append(p)
         candidates.sort(key=lambda p: (p['name'].lower(), p['team_code']))
         return candidates[:AUTOCOMPLETE_LIMIT]
 
     def get_all_player_autocomplete_candidates(self, query: str = '') -> list[dict]:
-        q = query.strip().lower()
         results = []
         for p in self.players.values():
             label = f"{p['name']} ({p['team_code']}) [{p['position_group']}]"
-            if not q or q in label.lower():
+            if self._matches_player_query(label, query):
                 results.append(p)
         results.sort(key=lambda p: (p['name'].lower(), p['team_code']))
         return results[:AUTOCOMPLETE_LIMIT]
@@ -1368,10 +1508,10 @@ class FantasyPwhlManager:
 
     def format_player_lookup_message(self, user_id: int | str, player_id: str, week_key: str | None = None) -> str:
         uid = str(user_id)
-        pid = str(player_id)
-        player = self.players.get(pid)
-        if not player:
-            return 'Player not found in the current roster cache.'
+        pid, resolve_err = self.resolve_player_id(player_id)
+        if not pid:
+            return resolve_err or 'Player not found in the current roster cache.'
+        player = self.players[pid]
 
         pending_key = self.ensure_pending_week()
         lines = [f"**{player['name']}** ({player['team_code']} — {player['position_detail'] or player['position_group']})"]
@@ -1640,6 +1780,64 @@ class FantasyPwhlManager:
 
         return '\n'.join(lines)
 
+    def format_cache_status_message(self, header: str = 'Fantasy PWHL — Cache Status') -> str:
+        meta = self.player_cache_meta or {}
+        season_id = meta.get('season_id') or 'unknown'
+        roster_season_id = meta.get('roster_season_id') or season_id
+        season_str = f'`{season_id}`'
+        if meta.get('used_preseason_fallback'):
+            season_str += f' (pre-season roster fallback: `{roster_season_id}`)'
+
+        pending_key = self.get_pending_week_key()
+        if pending_key and pending_key in self.weeks:
+            pw = self.weeks[pending_key]
+            pending_str = f"Week {pw['week_number']} ({pw['start_date']} to {pw['end_date']})"
+        else:
+            pending_str = 'None'
+
+        total_counts = {'F': 0, 'D': 0, 'G': 0}
+        team_counts: dict[str, dict[str, int]] = {}
+        for p in self.players.values():
+            tcode = (p.get('team_code') or f"Team {p.get('team_id', '?')}").strip()
+            pos = p.get('position_group', 'F')
+            if pos not in ('F', 'D', 'G'):
+                pos = 'F'
+            total_counts[pos] += 1
+            bucket = team_counts.setdefault(tcode, {'F': 0, 'D': 0, 'G': 0})
+            bucket[pos] += 1
+
+        total_players = len(self.players)
+        lines = [
+            f'**{header}**',
+            f"Season: {season_str} | Schedule: **{len(self.schedule)}** games | Pending: **{pending_str}**",
+            (
+                f"Cached Players: **{total_players}** across **{len(team_counts)}** teams "
+                f"({total_counts['F']} F, {total_counts['D']} D, {total_counts['G']} G)"
+            ),
+        ]
+
+        failed_teams = meta.get('failed_teams') or []
+        if failed_teams:
+            lines.append(f"⚠️ Failed team fetches (kept prior cache if available): `{', '.join(map(str, failed_teams))}`")
+
+        if not team_counts:
+            lines.append('_No players currently cached._')
+            return '\n'.join(lines)
+
+        team_col_w = max(4, max(len(t) for t in team_counts))
+        table_lines = [
+            f"{'Team':<{team_col_w}} |  F |  D |  G | Total",
+            f"{'-' * team_col_w}-+----+----+----+------",
+        ]
+        for tcode in sorted(team_counts.keys()):
+            c = team_counts[tcode]
+            t_tot = c['F'] + c['D'] + c['G']
+            table_lines.append(
+                f"{tcode:<{team_col_w}} | {c['F']:>2} | {c['D']:>2} | {c['G']:>2} | {t_tot:>5}"
+            )
+        lines.append('```\n' + '\n'.join(table_lines) + '\n```')
+        return '\n'.join(lines)
+
     def format_rules_message(self, version_id: str | None = None) -> str:
         if version_id:
             ver = get_scoring_version_by_id(version_id, self.scoring_versions)
@@ -1739,12 +1937,16 @@ class FantasyPwhlManager:
         except Exception:
             logger.exception('fantasy_pwhl._send_to_channel(): failed sending %s to %s', log_context, self.channel_id)
 
+    def _queue_startup_refresh(self):
+        if self._startup_refresh_queued:
+            return
+        self._startup_refresh_queued = True
+        logger.info('fantasy_pwhl._queue_startup_refresh(): player/schedule cache empty; queuing immediate startup refresh')
+        self.event_calendar.addEvent(EC.Event(TU.now(), self._startup_refresh))
+
     async def _startup_refresh(self):
-        try:
-            await self.refresh_rosters_and_schedule()
-            self._schedule_pending_lock_if_needed()
-        except Exception:
-            logger.exception('fantasy_pwhl._startup_refresh(): failed initial roster/schedule sync')
+        self._startup_refresh_queued = False
+        await self.ensure_cache_loaded()
         return None
 
     def start_scheduled_tasks(self):
@@ -1755,9 +1957,8 @@ class FantasyPwhlManager:
             next_daily = TU.next_daily_time(hour=8, include_today=True)
             logger.info('fantasy_pwhl.start_scheduled_tasks(): scheduling dailySync at %s', next_daily.isoformat())
             self.event_calendar.addEvent(EC.Event(next_daily, self.dailySync))
-            if not self.players or not self.schedule:
-                logger.info('fantasy_pwhl.start_scheduled_tasks(): player/schedule cache empty; queuing immediate startup refresh')
-                self.event_calendar.addEvent(EC.Event(TU.now(), self._startup_refresh))
+        if not self.players or not self.schedule:
+            self._queue_startup_refresh()
         self._schedule_pending_lock_if_needed()
 
     def _schedule_pending_lock_if_needed(self):
@@ -1920,10 +2121,14 @@ class FantasyPwhlManager:
 # Discord Slash Commands (/fantasy)
 # ---------------------------------------------------------------------------
 
+VISIBLE_PARAM_DESC = 'Set to True to show the response to everyone (default: only visible to you).'
+
+
 class FantasyPwhlDiscordCommands(app_commands.Group):
     def __init__(self, manager: FantasyPwhlManager):
         super().__init__(name='fantasy', description='Commands for 2-player Fantasy PWHL.')
         self.manager = manager
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def _add_player_autocomplete(
         self,
@@ -1986,87 +2191,150 @@ class FantasyPwhlDiscordCommands(app_commands.Group):
             for p in players
         ]
 
+    async def _send_with_cache(
+        self,
+        interaction: discord.Interaction,
+        build_msg: typing.Callable[[], str],
+        visible: bool = False,
+    ):
+        """Ensure roster/schedule cache is loaded (deferring if a network fetch is needed), then reply."""
+        ephemeral = not visible
+        if not self.manager.players or not self.manager.schedule:
+            await interaction.response.defer(ephemeral=ephemeral)
+            await self.manager.ensure_cache_loaded()
+            await interaction.followup.send(build_msg(), ephemeral=ephemeral)
+            return
+        await interaction.response.send_message(build_msg(), ephemeral=ephemeral)
+
     @app_commands.command(name='register', description='Register as one of the two Fantasy PWHL players (binds this channel on first use).')
-    async def register(self, interaction: discord.Interaction):
-        _, msg = self.manager.register_user(
-            interaction.user.id,
-            interaction.user.display_name,
-            interaction.channel_id,
-        )
-        await interaction.response.send_message(msg)
+    @app_commands.describe(visible=VISIBLE_PARAM_DESC)
+    async def register(self, interaction: discord.Interaction, visible: bool = False):
+        def _build() -> str:
+            _, msg = self.manager.register_user(
+                interaction.user.id,
+                interaction.user.display_name,
+                interaction.channel_id,
+            )
+            return msg
+
+        await self._send_with_cache(interaction, _build, visible=visible)
 
     @app_commands.command(name='add-player', description='Add an eligible PWHL player to your pending lineup.')
-    @app_commands.describe(player='Player to add (filtered to players with games next week and open positions).')
+    @app_commands.describe(
+        player='Player to add (filtered to players with games next week and open positions).',
+        visible=VISIBLE_PARAM_DESC,
+    )
     @app_commands.autocomplete(player=_add_player_autocomplete)
-    async def add_player(self, interaction: discord.Interaction, player: str):
-        ok, msg = self.manager.add_player(interaction.user.id, player)
-        if ok:
-            msg += '\n\n' + self.manager.format_pending_message(interaction.user.id)
-        await interaction.response.send_message(msg)
+    async def add_player(self, interaction: discord.Interaction, player: str, visible: bool = False):
+        def _build() -> str:
+            ok, msg = self.manager.add_player(interaction.user.id, player)
+            if ok:
+                msg += '\n\n' + self.manager.format_pending_message(interaction.user.id)
+            return msg
+
+        await self._send_with_cache(interaction, _build, visible=visible)
 
     @app_commands.command(name='remove-player', description='Remove a player from your pending lineup.')
-    @app_commands.describe(player='Player currently in your pending lineup to remove.')
+    @app_commands.describe(
+        player='Player currently in your pending lineup to remove.',
+        visible=VISIBLE_PARAM_DESC,
+    )
     @app_commands.autocomplete(player=_remove_player_autocomplete)
-    async def remove_player(self, interaction: discord.Interaction, player: str):
+    async def remove_player(self, interaction: discord.Interaction, player: str, visible: bool = False):
         ok, msg = self.manager.remove_player(interaction.user.id, player)
         if ok:
             msg += '\n\n' + self.manager.format_pending_message(interaction.user.id)
-        await interaction.response.send_message(msg)
+        await interaction.response.send_message(msg, ephemeral=not visible)
 
     @app_commands.command(name='swap-player', description='Swap a player in your pending lineup for an eligible player at the same position.')
     @app_commands.describe(
         remove='Player in your pending lineup to remove.',
         add='Eligible replacement player at the same position.',
+        visible=VISIBLE_PARAM_DESC,
     )
     @app_commands.autocomplete(remove=_remove_player_autocomplete, add=_swap_add_autocomplete)
-    async def swap_player(self, interaction: discord.Interaction, remove: str, add: str):
-        ok, msg = self.manager.swap_player(interaction.user.id, remove, add)
-        if ok:
-            msg += '\n\n' + self.manager.format_pending_message(interaction.user.id)
-        await interaction.response.send_message(msg)
+    async def swap_player(
+        self,
+        interaction: discord.Interaction,
+        remove: str,
+        add: str,
+        visible: bool = False,
+    ):
+        def _build() -> str:
+            ok, msg = self.manager.swap_player(interaction.user.id, remove, add)
+            if ok:
+                msg += '\n\n' + self.manager.format_pending_message(interaction.user.id)
+            return msg
+
+        await self._send_with_cache(interaction, _build, visible=visible)
 
     @app_commands.command(name='lineup', description='View your (or another user\'s) lineup and scores for a week.')
     @app_commands.describe(
         week='Optional week number (defaults to current/latest week).',
         user='Optional user whose lineup to view (defaults to you).',
+        visible=VISIBLE_PARAM_DESC,
     )
     async def lineup(
         self,
         interaction: discord.Interaction,
         week: typing.Optional[int] = None,
         user: typing.Optional[discord.User] = None,
+        visible: bool = False,
     ):
         target_uid = user.id if user else interaction.user.id
         wk = self.manager.get_week_key_by_number_or_default(week)
         if week is not None and wk is None:
-            await interaction.response.send_message(f'Week {week} not found.')
+            await interaction.response.send_message(f'Week {week} not found.', ephemeral=not visible)
             return
-        await interaction.response.send_message(self.manager.format_lineup_message(target_uid, week_key=wk))
+        await interaction.response.send_message(
+            self.manager.format_lineup_message(target_uid, week_key=wk),
+            ephemeral=not visible,
+        )
 
     @app_commands.command(name='pending', description='View pending lineup for the upcoming week.')
-    @app_commands.describe(user='Optional user whose pending lineup to view (defaults to you).')
+    @app_commands.describe(
+        user='Optional user whose pending lineup to view (defaults to you).',
+        visible=VISIBLE_PARAM_DESC,
+    )
     async def pending(
         self,
         interaction: discord.Interaction,
         user: typing.Optional[discord.User] = None,
+        visible: bool = False,
     ):
         target_uid = user.id if user else interaction.user.id
-        await interaction.response.send_message(self.manager.format_pending_message(target_uid))
+        await self._send_with_cache(
+            interaction,
+            lambda: self.manager.format_pending_message(target_uid),
+            visible=visible,
+        )
 
     @app_commands.command(name='matchup', description='View the head-to-head matchup for a week.')
-    @app_commands.describe(week='Optional week number (defaults to current/latest week).')
-    async def matchup(self, interaction: discord.Interaction, week: typing.Optional[int] = None):
+    @app_commands.describe(
+        week='Optional week number (defaults to current/latest week).',
+        visible=VISIBLE_PARAM_DESC,
+    )
+    async def matchup(
+        self,
+        interaction: discord.Interaction,
+        week: typing.Optional[int] = None,
+        visible: bool = False,
+    ):
         wk = self.manager.get_week_key_by_number_or_default(week)
         if week is not None and wk is None:
-            await interaction.response.send_message(f'Week {week} not found.')
+            await interaction.response.send_message(f'Week {week} not found.', ephemeral=not visible)
             return
-        await interaction.response.send_message(self.manager.format_matchup_message(week_key=wk))
+        await interaction.response.send_message(
+            self.manager.format_matchup_message(week_key=wk),
+            ephemeral=not visible,
+        )
 
     @app_commands.command(name='leaders', description='View all players\' best-game scores for a week (20 per page).')
     @app_commands.describe(
         week='Optional week number (defaults to current/latest week).',
         position='Optional position filter.',
         page='Page number (default 1; 20 players per page).',
+        visible=VISIBLE_PARAM_DESC,
     )
     @app_commands.choices(position=[
         app_commands.Choice(name='All', value='ALL'),
@@ -2080,20 +2348,23 @@ class FantasyPwhlDiscordCommands(app_commands.Group):
         week: typing.Optional[int] = None,
         position: typing.Optional[app_commands.Choice[str]] = None,
         page: app_commands.Range[int, 1, 50] = 1,
+        visible: bool = False,
     ):
         wk = self.manager.get_week_key_by_number_or_default(week)
         if week is not None and wk is None:
-            await interaction.response.send_message(f'Week {week} not found.')
+            await interaction.response.send_message(f'Week {week} not found.', ephemeral=not visible)
             return
         pos_val = None if (position is None or position.value == 'ALL') else position.value
         await interaction.response.send_message(
-            self.manager.format_leaders_message(week_key=wk, position=pos_val, page=page)
+            self.manager.format_leaders_message(week_key=wk, position=pos_val, page=page),
+            ephemeral=not visible,
         )
 
     @app_commands.command(name='player', description='Look up a player\'s pending-week schedule, cooldown status, and recent scores.')
     @app_commands.describe(
         player='Player to look up.',
         week='Optional specific week number for score breakdown.',
+        visible=VISIBLE_PARAM_DESC,
     )
     @app_commands.autocomplete(player=_all_player_autocomplete)
     async def player(
@@ -2101,39 +2372,93 @@ class FantasyPwhlDiscordCommands(app_commands.Group):
         interaction: discord.Interaction,
         player: str,
         week: typing.Optional[int] = None,
+        visible: bool = False,
     ):
         wk = self.manager.get_week_key_by_number_or_default(week) if week is not None else None
         if week is not None and wk is None:
-            await interaction.response.send_message(f'Week {week} not found.')
+            await interaction.response.send_message(f'Week {week} not found.', ephemeral=not visible)
             return
-        await interaction.response.send_message(
-            self.manager.format_player_lookup_message(interaction.user.id, player, week_key=wk)
+        await self._send_with_cache(
+            interaction,
+            lambda: self.manager.format_player_lookup_message(interaction.user.id, player, week_key=wk),
+            visible=visible,
         )
 
     @app_commands.command(name='schedule', description='View the overall or per-team PWHL schedule for the pending week.')
-    @app_commands.describe(team='Optional: filter the pending week schedule to a specific PWHL team.')
+    @app_commands.describe(
+        team='Optional: filter the pending week schedule to a specific PWHL team.',
+        visible=VISIBLE_PARAM_DESC,
+    )
     @app_commands.choices(team=HC.PWHL_TEAM_CHOICES)
     async def schedule(
         self,
         interaction: discord.Interaction,
         team: typing.Optional[app_commands.Choice[str]] = None,
+        visible: bool = False,
     ):
         team_key = team.value if team is not None else None
-        await interaction.response.send_message(self.manager.format_pending_schedule_message(team_key=team_key))
+        await self._send_with_cache(
+            interaction,
+            lambda: self.manager.format_pending_schedule_message(team_key=team_key),
+            visible=visible,
+        )
 
     @app_commands.command(name='roster', description='View the cached PWHL roster for a team grouped by position.')
-    @app_commands.describe(team='The PWHL team whose roster to view.')
+    @app_commands.describe(
+        team='The PWHL team whose roster to view.',
+        visible=VISIBLE_PARAM_DESC,
+    )
     @app_commands.choices(team=HC.PWHL_TEAM_CHOICES)
-    async def roster(self, interaction: discord.Interaction, team: app_commands.Choice[str]):
-        await interaction.response.send_message(
-            self.manager.format_team_roster_message(team.value, user_id=interaction.user.id)
+    async def roster(
+        self,
+        interaction: discord.Interaction,
+        team: app_commands.Choice[str],
+        visible: bool = False,
+    ):
+        await self._send_with_cache(
+            interaction,
+            lambda: self.manager.format_team_roster_message(team.value, user_id=interaction.user.id),
+            visible=visible,
         )
 
     @app_commands.command(name='standings', description='View the season head-to-head Fantasy PWHL standings.')
-    async def standings(self, interaction: discord.Interaction):
-        await interaction.response.send_message(self.manager.format_standings_message())
+    @app_commands.describe(visible=VISIBLE_PARAM_DESC)
+    async def standings(self, interaction: discord.Interaction, visible: bool = False):
+        await interaction.response.send_message(self.manager.format_standings_message(), ephemeral=not visible)
 
     @app_commands.command(name='rules', description='View Fantasy PWHL scoring rules and league settings.')
-    @app_commands.describe(version='Optional scoring version ID (e.g. v1). Defaults to the active version.')
-    async def rules(self, interaction: discord.Interaction, version: typing.Optional[str] = None):
-        await interaction.response.send_message(self.manager.format_rules_message(version_id=version), ephemeral=True)
+    @app_commands.describe(
+        version='Optional scoring version ID (e.g. v1). Defaults to the active version.',
+        visible=VISIBLE_PARAM_DESC,
+    )
+    async def rules(
+        self,
+        interaction: discord.Interaction,
+        version: typing.Optional[str] = None,
+        visible: bool = False,
+    ):
+        await interaction.response.send_message(
+            self.manager.format_rules_message(version_id=version),
+            ephemeral=not visible,
+        )
+
+    @app_commands.command(name='refresh-cache', description='Force a refresh of the PWHL roster and schedule cache.')
+    @app_commands.describe(visible=VISIBLE_PARAM_DESC)
+    async def refresh_cache(self, interaction: discord.Interaction, visible: bool = False):
+        ephemeral = not visible
+
+        await interaction.response.send_message(
+            'Started refreshing the PWHL roster and schedule cache. I will post the updated cache summary once it finishes.',
+            ephemeral=ephemeral,
+        )
+
+        async def _run_refresh():
+            try:
+                _, summary_msg = await self.manager.force_refresh_cache()
+                await interaction.followup.send(summary_msg, ephemeral=ephemeral)
+            except Exception:
+                logger.exception('fantasy_pwhl.refresh_cache(): failed sending follow-up cache summary')
+
+        task = asyncio.create_task(_run_refresh())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)

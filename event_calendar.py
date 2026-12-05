@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime
 import heapq
 import itertools
+import logging
 import pytz
 
 
@@ -24,7 +25,8 @@ class EventCalendar(commands.Cog):
         self.lock = asyncio.Lock()
 
     def start(self):
-        self.checkEventCalendar.start()
+        if not self.checkEventCalendar.is_running():
+            self.checkEventCalendar.start()
 
     async def addEventWithLock(self, event):
         async with self.lock:
@@ -43,9 +45,12 @@ class EventCalendar(commands.Cog):
                 now = datetime.now(tz=pytz.timezone('US/Pacific'))
                 while len(self.events) > 0 and now > self.events[0][0]:
                     _, _, event = heapq.heappop(self.events)
-                    new_event = await event.callback()
-                    if new_event is not None:
-                        self.addEvent(new_event)
+                    try:
+                        new_event = await event.callback()
+                        if new_event is not None:
+                            self.addEvent(new_event)
+                    except Exception:
+                        logging.exception('EventCalendar.checkEventCalendar(): unhandled exception in event callback')
 
     @checkEventCalendar.before_loop
     async def before_checkEventCalendar(self):

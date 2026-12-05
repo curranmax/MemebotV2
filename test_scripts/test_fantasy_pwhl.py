@@ -823,9 +823,16 @@ class FantasyPwhlUserJourneysTest(unittest.TestCase):
             names,
             {
                 'register', 'add-player', 'remove-player', 'swap-player',
-                'lineup', 'pending', 'matchup', 'leaders', 'player', 'schedule', 'roster', 'standings', 'rules',
+                'lineup', 'pending', 'matchup', 'leaders', 'player', 'schedule',
+                'roster', 'standings', 'rules', 'refresh-cache',
             },
         )
+        # Every /fantasy command must expose an optional `visible` flag defaulting to False
+        for cmd in fantasy_grp.commands:
+            self.assertIn('visible', cmd._params, f'Command {cmd.name} missing visible param')
+            vis_param = cmd._params['visible']
+            self.assertFalse(vis_param.required, f'Command {cmd.name} visible param should be optional')
+            self.assertIs(vis_param.default, False, f'Command {cmd.name} visible default should be False')
 
     # -----------------------------------------------------------------------
     # Journey 13: Pending Week Schedule (Overall + Per-Team Filtering)
@@ -897,6 +904,221 @@ class FantasyPwhlUserJourneysTest(unittest.TestCase):
         self.assertIn('**Cayla Barnes** (RD)', roster_msg)
         self.assertIn('**Kristen Campbell** (G)', roster_msg)
         self.assertNotIn('Aerin Frankel', roster_msg)
+
+    # -----------------------------------------------------------------------
+    # Journey 15: Name/Accent Resolution, Autocomplete Normalization & Cold Start
+    # -----------------------------------------------------------------------
+    def test_name_and_accent_resolution_and_autocomplete(self):
+        players = make_sample_players()
+        # Use authentic accented name for Alina Müller
+        players['104']['name'] = 'Alina Müller'
+        schedule = [
+            make_game('1', date(2026, 12, 5), 12, '8', 'SEA', 'Seattle Torrent', '1', 'BOS', 'Boston Fleet'),
+        ]
+        now_dt = TU.combine_in_tz(date(2026, 12, 4), time(20, 0))
+        mgr = self._create_manager(FakeApi(players, schedule), now_dt=now_dt)
+
+        with patch('fantasy_pwhl.TU.now', return_value=now_dt):
+            mgr.register_user(1001, 'Alice', 555)
+
+            # Accent-insensitive autocomplete matches 'Alina Müller' when typing 'alina muller'
+            ac_matches = mgr.get_add_autocomplete_candidates(1001, query='alina muller')
+            self.assertEqual([p['player_id'] for p in ac_matches], ['104'])
+
+            # Add player by unaccented name (user hits Enter without clicking autocomplete)
+            ok_accent, msg_accent = mgr.add_player(1001, 'Alina Muller')
+            self.assertTrue(ok_accent, msg_accent)
+            self.assertIn('104', mgr.weeks['2026-12-04']['lineups']['1001']['forwards'])
+
+            # Add player by formatted autocomplete label
+            ok_label, msg_label = mgr.add_player(1001, 'Hilary Knight (SEA) [F]')
+            self.assertTrue(ok_label, msg_label)
+            self.assertIn('102', mgr.weeks['2026-12-04']['lineups']['1001']['forwards'])
+
+            # Lookup player by name works
+            lookup_msg = mgr.format_player_lookup_message(1001, 'alina muller')
+            self.assertIn('Alina Müller', lookup_msg)
+
+            # Swap and remove by name work
+            ok_swap, msg_swap = mgr.swap_player(1001, 'Alina Muller', 'Hannah Bilka')
+            self.assertTrue(ok_swap, msg_swap)
+            self.assertIn('101', mgr.weeks['2026-12-04']['lineups']['1001']['forwards'])
+            self.assertNotIn('104', mgr.weeks['2026-12-04']['lineups']['1001']['forwards'])
+
+            ok_rm, msg_rm = mgr.remove_player(1001, 'hilary knight')
+            self.assertTrue(ok_rm, msg_rm)
+            self.assertNotIn('102', mgr.weeks['2026-12-04']['lineups']['1001']['forwards'])
+
+    def test_cold_start_friday_registration_and_eligible_cache_sync(self):
+        players = make_sample_players()
+        schedule = [
+            make_game('1', date(2026, 12, 5), 12, '8', 'SEA', 'Seattle Torrent', '9', 'VAN', 'Vancouver Goldeneyes'),
+            make_game('2', date(2026, 12, 12), 12, '8', 'SEA', 'Seattle Torrent', '9', 'VAN', 'Vancouver Goldeneyes'),
+        ]
+        fri_evening = TU.combine_in_tz(date(2026, 12, 4), time(20, 0))
+        api = FakeApi(players, schedule)
+
+        # Cold start: no state file, no cache file -> startup refresh queued even before registration
+        mgr = FP.FantasyPwhlManager(
+            discord_client=self.client,
+            event_calendar=self.ec,
+            state_fname=self.state_path,
+            player_cache_fname=self.cache_path,
+            api_module=api,
+        )
+        self.assertTrue(mgr._startup_refresh_queued)
+
+        with patch('fantasy_pwhl.TU.now', return_value=fri_evening), \
+             patch('fantasy_pwhl.TU.today', return_value=fri_evening.date()):
+            # Registering before schedule loads must NOT create a bogus Dec 11 week skipping Dec 4
+            ok, _ = mgr.register_user(1001, 'Alice', 555)
+            self.assertTrue(ok)
+            self.assertEqual(mgr.weeks, {})
+
+            # Once cache refreshes, Week 1 (2026-12-04) is created and eligible cache is populated
+            mgr.refresh_rosters_and_schedule_sync(today_date=fri_evening.date())
+            self.assertIn('2026-12-04', mgr.weeks)
+            self.assertNotIn('2026-12-11', mgr.weeks)
+            self.assertEqual(mgr.get_pending_week_key(), '2026-12-04')
+            cands = mgr.get_add_autocomplete_candidates(1001)
+            self.assertTrue(any(p['player_id'] == '101' for p in cands))
+
+    def test_fetch_all_rosters_retries_and_survives_single_team_failure(self):
+        fake_seasons = [
+            {'season_id': '11', 'season_name': '2026-27 Regular Season', 'career': '1', 'playoff': '0', 'start_date': '2026-12-04', 'end_date': '2027-04-19'},
+        ]
+        fake_teams = [
+            {'id': '1', 'code': 'BOS', 'name': 'Boston Fleet'},
+            {'id': '8', 'code': 'SEA', 'name': 'Seattle Torrent'},
+        ]
+        calls = {'1': 0, '8': 0}
+
+        def flaky_roster(tid, sid, team_code=''):
+            calls[tid] += 1
+            if tid == '1' and calls[tid] == 1:
+                raise TimeoutError('transient timeout')
+            if tid == '8':
+                raise TimeoutError('persistent timeout')
+            return [{'player_id': '18', 'name': 'Sophie Shirley', 'team_id': '1', 'team_code': 'BOS', 'position_group': 'F', 'position_detail': 'RW', 'jersey_number': '9'}]
+
+        with patch('pwhl_api.fetch_seasons', return_value=fake_seasons), \
+             patch('pwhl_api.fetch_teams', return_value=fake_teams), \
+             patch('pwhl_api.fetch_team_roster', side_effect=flaky_roster):
+            players, meta = pwhl_api.fetch_all_rosters(today_date=date(2026, 12, 4))
+
+        self.assertIn('18', players)
+        self.assertEqual(meta['failed_teams'], ['8'])
+        self.assertEqual(calls['1'], 2)
+        self.assertEqual(calls['8'], 2)
+
+    # -----------------------------------------------------------------------
+    # Journey 16: Ephemeral Default + Optional Visible Flag & /fantasy refresh-cache
+    # -----------------------------------------------------------------------
+    def test_ephemeral_default_visible_flag_and_refresh_cache_command(self):
+        players = make_sample_players()
+        schedule = [
+            make_game('1', date(2026, 12, 5), 12, '8', 'SEA', 'Seattle Torrent', '9', 'VAN', 'Vancouver Goldeneyes'),
+        ]
+        now_dt = TU.combine_in_tz(date(2026, 12, 4), time(20, 0))
+        mgr = self._create_manager(FakeApi(players, schedule), now_dt=now_dt)
+        grp = mgr.getDiscordCommands()[0]
+
+        def make_fake_interaction(user_id=1001, channel_id=555):
+            sent = []
+            followups = []
+            deferred = []
+
+            class FakeResponse:
+                async def send_message(self, content, *, ephemeral=False):
+                    sent.append((content, ephemeral))
+
+                async def defer(self, *, ephemeral=False):
+                    deferred.append(ephemeral)
+
+            class FakeFollowup:
+                async def send(self, content, *, ephemeral=False):
+                    followups.append((content, ephemeral))
+
+            inter = MagicMock()
+            inter.user = MagicMock(id=user_id, display_name='Alice')
+            inter.channel_id = channel_id
+            inter.response = FakeResponse()
+            inter.followup = FakeFollowup()
+            return inter, sent, followups, deferred
+
+        # 1) Regular command defaults to ephemeral=True; visible=True sends ephemeral=False
+        inter_priv, sent_priv, _, _ = make_fake_interaction()
+        run_coro_sync(grp.standings.callback(grp, inter_priv))
+        self.assertEqual(len(sent_priv), 1)
+        self.assertTrue(sent_priv[0][1])
+
+        inter_pub, sent_pub, _, _ = make_fake_interaction()
+        run_coro_sync(grp.standings.callback(grp, inter_pub, visible=True))
+        self.assertEqual(len(sent_pub), 1)
+        self.assertFalse(sent_pub[0][1])
+
+        # 2) Cache status message lists per-team counts by position and does NOT list player names
+        status_msg = mgr.format_cache_status_message()
+        self.assertIn('Cached Players: **14** across **4** teams (6 F, 4 D, 4 G)', status_msg)
+        self.assertIn('BOS', status_msg)
+        self.assertIn('SEA', status_msg)
+        self.assertIn('VAN', status_msg)
+        self.assertIn('NY', status_msg)
+        self.assertNotIn('Hannah Bilka', status_msg)
+        self.assertNotIn('Hilary Knight', status_msg)
+
+        # 3) /fantasy refresh-cache returns early, then background task sends cache summary follow-up
+        inter_rc, sent_rc, followups_rc, _ = make_fake_interaction()
+        spawned_coros = []
+
+        class FakeTask:
+            def add_done_callback(self, cb):
+                pass
+
+        def fake_create_task(coro):
+            # Initial "started" message must already have been sent before background task is created
+            self.assertEqual(len(sent_rc), 1)
+            spawned_coros.append(coro)
+            return FakeTask()
+
+        async def fake_refresh(today_date=None):
+            mgr.refresh_rosters_and_schedule_sync(today_date=now_dt.date())
+
+        with patch('fantasy_pwhl.asyncio.create_task', side_effect=fake_create_task), \
+             patch.object(mgr, 'refresh_rosters_and_schedule', side_effect=fake_refresh), \
+             patch('fantasy_pwhl.TU.now', return_value=now_dt):
+            run_coro_sync(grp.refresh_cache.callback(grp, inter_rc, visible=False))
+            # Returned early before follow-up was sent
+            self.assertEqual(len(sent_rc), 1)
+            self.assertIn('Started refreshing', sent_rc[0][0])
+            self.assertTrue(sent_rc[0][1])  # ephemeral=True by default
+            self.assertEqual(len(followups_rc), 0)
+            self.assertEqual(len(spawned_coros), 1)
+
+            # Now drive the background task to completion
+            run_coro_sync(spawned_coros[0])
+            self.assertEqual(len(followups_rc), 1)
+            summary_text, followup_eph = followups_rc[0]
+            self.assertTrue(followup_eph)  # matches ephemeral=True
+            self.assertIn('Cache Refresh Complete', summary_text)
+            self.assertIn('SEA', summary_text)
+            self.assertNotIn('Hannah Bilka', summary_text)
+
+        # 4) /fantasy refresh-cache with visible=True makes both messages public
+        inter_rc_pub, sent_rc_pub, followups_rc_pub, _ = make_fake_interaction()
+        spawned_pub = []
+
+        def fake_create_task_pub(coro):
+            spawned_pub.append(coro)
+            return FakeTask()
+
+        with patch('fantasy_pwhl.asyncio.create_task', side_effect=fake_create_task_pub), \
+             patch.object(mgr, 'refresh_rosters_and_schedule', side_effect=fake_refresh), \
+             patch('fantasy_pwhl.TU.now', return_value=now_dt):
+            run_coro_sync(grp.refresh_cache.callback(grp, inter_rc_pub, visible=True))
+            self.assertFalse(sent_rc_pub[0][1])
+            run_coro_sync(spawned_pub[0])
+            self.assertFalse(followups_rc_pub[0][1])
 
 
 if __name__ == '__main__':
