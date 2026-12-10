@@ -20,6 +20,14 @@ DPS = 'DPS'
 SUPPORT = 'Support'
 ROLES = [TANK, DPS, SUPPORT]
 
+MODE_5V5_RQ = '5v5 Role Queue'
+MODE_6V6_RQ = '6v6 Role Queue'
+MODE_6V6_OQ = '6v6 Open Queue'
+COMP_MODES = [MODE_5V5_RQ, MODE_6V6_RQ, MODE_6V6_OQ]
+DEFAULT_COMP_MODE = MODE_5V5_RQ
+ROLE_QUEUE_MODES = {MODE_5V5_RQ, MODE_6V6_RQ}
+OPEN_QUEUE_MODES = {MODE_6V6_OQ}
+
 # Load maps, heroes, and stadium heroes constants from human-readable JSON
 with open('data/overwatch_data.json', 'r', encoding='utf-8') as f:
     _ow_data = json.load(f)
@@ -134,15 +142,17 @@ class OwTrackerDiscordCommands(app_commands.Group):
         for result in ['Win', 'Loss', 'Draw']
     ]
 
+    MODE_CHOICES = [
+        app_commands.Choice(name=mode, value=mode)
+        for mode in COMP_MODES
+    ]
+
     def __init__(self, ow_tracker_manager, *args, **kwargs):
         super(OwTrackerDiscordCommands, self).__init__(name='ow-tracker',
                                                        *args,
                                                        **kwargs)
 
         self.ow_tracker_manager = ow_tracker_manager
-
-        # This is a workaround to make hero_autocomplete accept an optional role.
-        self.autocomplete_role = None
 
     MAP_CHOICES = [app_commands.Choice(name=map, value=map) for map in MAPS]
 
@@ -174,21 +184,29 @@ class OwTrackerDiscordCommands(app_commands.Group):
     async def hero_autocomplete_with_role(
             self, interaction: discord.Interaction,
             current: str) -> typing.List[app_commands.Choice[str]]:
-        # This is a workaround to make hero_autocomplete accept an optional role.
-        self.autocomplete_role = self.ow_tracker_manager.getSelectedRole(
+        role = self.ow_tracker_manager.getSelectedRoleForAutocomplete(
             interaction.user.id)
-        return await self.hero_autocomplete(interaction, current)
+        return self._get_hero_autocomplete_choices(interaction.user.id,
+                                                   current,
+                                                   role=role)
 
     async def hero_autocomplete(
             self, interaction: discord.Interaction,
             current: str) -> typing.List[app_commands.Choice[str]]:
+        return self._get_hero_autocomplete_choices(interaction.user.id,
+                                                   current,
+                                                   role=None)
+
+    def _get_hero_autocomplete_choices(
+            self,
+            user_id,
+            current: str,
+            role: typing.Optional[str] = None
+    ) -> typing.List[app_commands.Choice[str]]:
         hero_choices = [
             v for v in OwTrackerDiscordCommands.HERO_CHOICES
-            if self.autocomplete_role is None
-            or HEROES[v.value] == self.autocomplete_role
+            if role is None or HEROES[v.value] == role
         ]
-        # This is a workaround to make hero_autocomplete accept an optional role.
-        self.autocomplete_role = None
 
         # Get the edit distance between the current string and heroes. Subtract
         # out the difference between the hero name and current string to account
@@ -199,7 +217,7 @@ class OwTrackerDiscordCommands(app_commands.Group):
         }
 
         # Get the usage rate of the heroes
-        hero_usage = self.ow_tracker_manager.getHeroUsage(interaction.user.id)
+        hero_usage = self.ow_tracker_manager.getHeroUsage(user_id)
 
         # The heroes are sorted by (hero edit distance ascending, hero usage descending, hero name ascending)
         hero_choices.sort(key=lambda hero: (hero_edit_distance[
@@ -260,59 +278,81 @@ class OwTrackerDiscordCommands(app_commands.Group):
 
         return power_choices
 
+    def _resolve_mode_arg(self, user_id, mode, fallback_to_default=True):
+        if mode is not None:
+            return mode.value if isinstance(mode, app_commands.Choice) else mode
+        if fallback_to_default:
+            return self.ow_tracker_manager.getCompMode(user_id)
+        return None
+
     @app_commands.command(name='add-win', description='Record win')
     @app_commands.describe(
         map='Map the game was played on.',
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
-        percent='Percent of the map where this hero was played.')
+        percent='Percent of the map where this hero was played.',
+        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+    @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_win(self,
                       interaction: discord.Interaction,
                       map: str,
                       hero: str,
-                      percent: typing.Optional[float] = 1.0):
+                      percent: typing.Optional[float] = 1.0,
+                      mode: typing.Optional[app_commands.Choice[str]] = None):
+        game_mode = self._resolve_mode_arg(interaction.user.id, mode)
         await self._addGame(
             interaction,
             OverwatchGame(
                 OverwatchGame.WIN, map, hero, percent,
-                self.ow_tracker_manager.getSeason(interaction.user.id)))
+                self.ow_tracker_manager.getSeason(interaction.user.id),
+                mode=game_mode))
 
     @app_commands.command(name='add-loss', description='Record lose')
     @app_commands.describe(
         map='Map the game was played on.',
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
-        percent='Percent of the map where this hero was played.')
+        percent='Percent of the map where this hero was played.',
+        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+    @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_loss(self,
                        interaction: discord.Interaction,
                        map: str,
                        hero: str,
-                       percent: typing.Optional[float] = 1.0):
+                       percent: typing.Optional[float] = 1.0,
+                       mode: typing.Optional[app_commands.Choice[str]] = None):
+        game_mode = self._resolve_mode_arg(interaction.user.id, mode)
         await self._addGame(
             interaction,
             OverwatchGame(
                 OverwatchGame.LOSS, map, hero, percent,
-                self.ow_tracker_manager.getSeason(interaction.user.id)))
+                self.ow_tracker_manager.getSeason(interaction.user.id),
+                mode=game_mode))
 
-    @app_commands.command(name='add-draw', description='Record lose')
+    @app_commands.command(name='add-draw', description='Record draw')
     @app_commands.describe(
         map='Map the game was played on.',
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
-        percent='Percent of the map where this hero was played.')
+        percent='Percent of the map where this hero was played.',
+        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+    @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_draw(self,
                        interaction: discord.Interaction,
                        map: str,
                        hero: str,
-                       percent: typing.Optional[float] = 1.0):
+                       percent: typing.Optional[float] = 1.0,
+                       mode: typing.Optional[app_commands.Choice[str]] = None):
+        game_mode = self._resolve_mode_arg(interaction.user.id, mode)
         await self._addGame(
             interaction,
             OverwatchGame(
                 OverwatchGame.DRAW, map, hero, percent,
-                self.ow_tracker_manager.getSeason(interaction.user.id)))
+                self.ow_tracker_manager.getSeason(interaction.user.id),
+                mode=game_mode))
 
     async def _addGame(self, interaction, new_game):
         latest_game = self.ow_tracker_manager.addGame(interaction.user.id,
@@ -427,22 +467,35 @@ class OwTrackerDiscordCommands(app_commands.Group):
 
     @app_commands.command(name='list-recent-games',
                           description='Stats on recent results.')
-    @app_commands.describe(num_games='Number of games to show.')
-    async def list_recent_games(self,
-                                interaction: discord.Interaction,
-                                num_games: typing.Optional[int] = 10):
+    @app_commands.describe(
+        num_games='Number of games to show.',
+        mode='Optional comp mode filter. If not set, includes all comp modes.')
+    @app_commands.choices(mode=MODE_CHOICES)
+    async def list_recent_games(
+            self,
+            interaction: discord.Interaction,
+            num_games: typing.Optional[int] = 10,
+            mode: typing.Optional[app_commands.Choice[str]] = None):
         if num_games < 1:
             num_games = 1
 
-        recent_games = self.ow_tracker_manager.getRecentGames(
-            interaction.user.id, num_games=num_games)
+        mode_val = self._resolve_mode_arg(interaction.user.id,
+                                          mode,
+                                          fallback_to_default=False)
+        recent_games_with_indices = self.ow_tracker_manager.getRecentGamesWithIndices(
+            interaction.user.id, num_games=num_games, mode=mode_val)
+        recent_games = [game for _, game in recent_games_with_indices]
 
-        message = 'Results (W-L-D) of the {} game(s):\n'.format(
-            len(recent_games))
+        if mode_val is not None:
+            message = 'Results (W-L-D) of the {} {} game(s):\n'.format(
+                len(recent_games), mode_val)
+        else:
+            message = 'Results (W-L-D) of the {} game(s):\n'.format(
+                len(recent_games))
         message += self._getSummaryMessage(recent_games)
 
-        for i, game in enumerate(reversed(recent_games)):
-            message += '\nGame {}'.format(i + 1) + game.msgStr()
+        for game_ind, game in reversed(recent_games_with_indices):
+            message += '\nGame {}'.format(game_ind) + game.msgStr()
 
         await interaction.response.send_message(message, ephemeral=True)
 
@@ -476,8 +529,10 @@ class OwTrackerDiscordCommands(app_commands.Group):
         map='Map the game was played on.',
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
-        percent='Percent of the map where this hero was played.')
-    @app_commands.choices(result=RESULT_CHOICES)
+        percent='Percent of the map where this hero was played.',
+        season='Season the game was played in.',
+        mode='Comp mode the game was played in.')
+    @app_commands.choices(result=RESULT_CHOICES, mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def update_game(
             self,
@@ -486,12 +541,17 @@ class OwTrackerDiscordCommands(app_commands.Group):
             map: typing.Optional[str] = None,
             hero: typing.Optional[str] = None,
             percent: typing.Optional[float] = 1.0,
-            season: typing.Optional[int] = None):
+            season: typing.Optional[int] = None,
+            mode: typing.Optional[app_commands.Choice[str]] = None):
         if result is not None:
-            result = result.value
+            result = result.value if isinstance(result, app_commands.Choice) else result
+        mode_val = self._resolve_mode_arg(interaction.user.id,
+                                          mode,
+                                          fallback_to_default=False)
 
         updated_game = self.ow_tracker_manager.updateGame(
-            interaction.user.id, result, map, hero, percent, season)
+            interaction.user.id, result, map, hero, percent, season,
+            mode=mode_val)
 
         if updated_game is None:
             message = 'Unable to update game.'
@@ -520,18 +580,46 @@ class OwTrackerDiscordCommands(app_commands.Group):
         await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(
+        name='update-mode',
+        description=
+        'Updates the default comp mode for new games. If no arg is given, the current mode will be printed.'
+    )
+    @app_commands.describe(
+        mode=
+        'Comp mode to set as default for new games. If not given, prints the current mode.'
+    )
+    @app_commands.choices(mode=MODE_CHOICES)
+    async def update_mode(
+            self,
+            interaction: discord.Interaction,
+            mode: typing.Optional[app_commands.Choice[str]] = None):
+        if mode is not None:
+            mode_val = self._resolve_mode_arg(interaction.user.id,
+                                              mode,
+                                              fallback_to_default=False)
+            self.ow_tracker_manager.updateCompMode(interaction.user.id,
+                                                   mode_val)
+
+        message = 'Tracker will set new games to mode {}'.format(
+            self.ow_tracker_manager.getCompMode(interaction.user.id))
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @app_commands.command(
         name='hero-usage-stats',
         description=
         'Output stats about hero usage and winrate for the last 3 seasons.')
     @app_commands.describe(
         include_zero_gp_heroes=
         'Whether or not to include heroes with zero games played. False by default.',
-        num_heroes='Maximum number of heroes PER ROLE to display.')
+        num_heroes='Maximum number of heroes PER ROLE to display.',
+        mode='Optional comp mode filter. If not set, includes all comp modes.')
+    @app_commands.choices(mode=MODE_CHOICES)
     async def hero_usage_stats(
             self,
             interaction: discord.Interaction,
             include_zero_gp_heroes: typing.Optional[bool] = False,
-            num_heroes: typing.Optional[int] = None):
+            num_heroes: typing.Optional[int] = None,
+            mode: typing.Optional[app_commands.Choice[str]] = None):
         # Tank --> GP XX, WLD WW.W-LL.L-DD.D
         # -----------------------------------------
         # Hero #1 --> GP XX, R WW.W-LL.L-DD.D
@@ -549,9 +637,13 @@ class OwTrackerDiscordCommands(app_commands.Group):
         # Hero #1 --> GP XX, R WW.W-LL.L-DD.D
         # ...
         # -----------------------------------------
-        hero_usage = self.ow_tracker_manager.getHeroUsage(interaction.user.id)
+        mode_val = self._resolve_mode_arg(interaction.user.id,
+                                          mode,
+                                          fallback_to_default=False)
+        hero_usage = self.ow_tracker_manager.getHeroUsage(interaction.user.id,
+                                                          mode=mode_val)
         hero_usage_by_result = self.ow_tracker_manager.getHeroUsageByResult(
-            interaction.user.id)
+            interaction.user.id, mode=mode_val)
 
         num_format = lambda v: '{:.2f}'.format(v).rstrip('0').rstrip('.')
 
@@ -612,12 +704,23 @@ class OwTrackerDiscordCommands(app_commands.Group):
                     lines.append(' {} -> GP {}, WLD {}-{}-{}'.format(*vs))
                 lines.append('-')
                 lines.append('')
+
+        if not lines:
+            if mode_val is not None:
+                message = 'No hero usage stats found for {}.'.format(mode_val)
+            else:
+                message = 'No hero usage stats found.'
+            await interaction.response.send_message(message, ephemeral=True)
+            return
+
         max_len = max(len(line) for line in lines)
         for i in range(len(lines)):
             if lines[i] == '-':
                 lines[i] = '-' * (max_len)
 
-        message = '```\n' + '\n'.join(lines) + '```'
+        prefix = 'Hero usage stats ({}):\n'.format(
+            mode_val) if mode_val is not None else ''
+        message = prefix + '```\n' + '\n'.join(lines) + '```'
         if len(message) >= 2000:
             message = 'Result is too large, use the "num_heroes" arg to decrease size of the result.'
         await interaction.response.send_message(message, ephemeral=True)
@@ -939,6 +1042,17 @@ class OverwatchTrackerManager:
 
         # Migrate and sanitize trackers
         for _, owt in self.overwatch_trackers.items():
+            if not hasattr(owt, 'comp_mode') or owt.comp_mode not in COMP_MODES:
+                owt.comp_mode = DEFAULT_COMP_MODE
+
+            for game in getattr(owt, 'games', None) or []:
+                if isinstance(game, OverwatchGame) and not hasattr(game, 'mode'):
+                    game.mode = DEFAULT_COMP_MODE
+
+            selected_game = getattr(owt, 'selected_game', None)
+            if isinstance(selected_game, OverwatchGame) and not hasattr(selected_game, 'mode'):
+                selected_game.mode = DEFAULT_COMP_MODE
+
             if not hasattr(owt, 'weekly_tracker') or owt.weekly_tracker is None:
                 continue
             wt = owt.weekly_tracker
@@ -956,6 +1070,9 @@ class OverwatchTrackerManager:
                     week.goal = Goal(week.goal)
                 if not hasattr(week, 'skipped'):
                     week.skipped = False
+                for game in getattr(week, 'games', None) or []:
+                    if isinstance(game, OverwatchGame) and not hasattr(game, 'mode'):
+                        game.mode = DEFAULT_COMP_MODE
 
     # TODO make this async
     # TODO Add a lock for this
@@ -980,18 +1097,23 @@ class OverwatchTrackerManager:
         overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
         return overwatch_tracker.getGamesFromPastDays(num_days=num_days)
 
-    def getRecentGames(self, user_id, num_games=10):
+    def getRecentGames(self, user_id, num_games=10, mode=None):
         overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
-        return overwatch_tracker.getRecentGames(num_games=num_games)
+        return overwatch_tracker.getRecentGames(num_games=num_games, mode=mode)
+
+    def getRecentGamesWithIndices(self, user_id, num_games=10, mode=None):
+        overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
+        return overwatch_tracker.getRecentGamesWithIndices(
+            num_games=num_games, mode=mode)
 
     def selectGame(self, user_id, game_ind):
         overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
         return overwatch_tracker.selectGame(game_ind)
 
-    def updateGame(self, user_id, result, map, hero, weight, season):
+    def updateGame(self, user_id, result, map, hero, weight, season, mode=None):
         overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
         updated_game = overwatch_tracker.updateGame(result, map, hero, weight,
-                                                    season)
+                                                    season, mode=mode)
         if updated_game is not None:
             self.saveTrackersToFile()
         return updated_game
@@ -1011,17 +1133,33 @@ class OverwatchTrackerManager:
         if season_changed:
             self.saveTrackersToFile()
 
-    def getHeroUsage(self, user_id):
-        return self._getOrCreateOwTrackerForUser(user_id).getHeroUsage()
+    def getCompMode(self, user_id):
+        overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
+        return overwatch_tracker.getCompMode()
 
-    def getHeroUsageByResult(self, user_id):
+    def updateCompMode(self, user_id, new_mode):
+        overwatch_tracker = self._getOrCreateOwTrackerForUser(user_id)
+        mode_changed = overwatch_tracker.updateCompMode(new_mode)
+        if mode_changed:
+            self.saveTrackersToFile()
+
+    def getHeroUsage(self, user_id, mode=None):
+        return self._getOrCreateOwTrackerForUser(user_id).getHeroUsage(mode=mode)
+
+    def getHeroUsageByResult(self, user_id, mode=None):
         return self._getOrCreateOwTrackerForUser(
-            user_id).getHeroUsageByResult()
+            user_id).getHeroUsageByResult(mode=mode)
 
     def getSelectedRole(self, user_id):
         if user_id not in self.overwatch_trackers:
             return None
         return self._getOrCreateOwTrackerForUser(user_id).getSelectedRole()
+
+    def getSelectedRoleForAutocomplete(self, user_id):
+        if user_id not in self.overwatch_trackers:
+            return None
+        return self._getOrCreateOwTrackerForUser(
+            user_id).getSelectedRoleForAutocomplete()
 
     def getWeeklyTracker(self, user_id):
         if user_id not in self.overwatch_trackers:
@@ -1188,6 +1326,7 @@ class OverwatchTracker:
         
         # Hero usage is just for regular comp
         self.hero_usage = None
+        self.hero_usage_by_result = None
 
         # List of StadiumGames (stadium)
         self.stadium_games = []
@@ -1196,6 +1335,9 @@ class OverwatchTracker:
         # Season is shared between Regular comp + Stadium
         self.season = -1
 
+        # Default comp mode for new games (5v5 Role Queue by default)
+        self.comp_mode = DEFAULT_COMP_MODE
+
         # Tracker for weekly goal of number of games.
         self.weekly_tracker = WeeklyTracker()
 
@@ -1203,59 +1345,87 @@ class OverwatchTracker:
     def addGame(self, overwatch_game):
         self.games.append(overwatch_game)
         self.selected_game = self.games[-1]
-        self._addGameToHeroUsage(self.selected_game)
-        if hasattr(self, 'weekly_tracker'):
+        if getattr(self, 'hero_usage', None) is None or getattr(
+                self, 'hero_usage_by_result', None) is None:
+            self._calculateHeroUsage()
+        else:
+            self._addGameToHeroUsage(self.selected_game)
+        if hasattr(self, 'weekly_tracker') and self.weekly_tracker is not None:
             self.weekly_tracker.addGame(overwatch_game)
         return self.selected_game
 
     def addHeroToSelectedGame(self, hero, weight):
         if self.selected_game is None:
             return None
-        self._removeGameFromHeroUsage(self.selected_game)
         self.selected_game.heroes.append((getHero(hero), weight))
-        self._addGameToHeroUsage(self.selected_game)
+        self.selected_game.updateRole()
+        self._calculateHeroUsage()
         return self.selected_game
 
     def getGamesFromPastDays(self, num_days=7):
         return self._getRecentGames(self.games, num_days)
 
-    def getRecentGames(self, num_games=10):
-        if len(self.games) == 0:
+    def getRecentGames(self, num_games=10, mode=None):
+        games = self.games if mode is None else [
+            g for g in self.games if g.getMode() == mode
+        ]
+        if len(games) == 0:
             return []
 
-        if len(self.games) < num_games:
-            num_games = len(self.games)
+        if len(games) < num_games:
+            num_games = len(games)
 
-        return self.games[-num_games:]
+        return games[-num_games:]
+
+    def getRecentGamesWithIndices(self, num_games=10, mode=None):
+        total = len(self.games)
+        indexed = [
+            (total - idx, g) for idx, g in enumerate(self.games)
+            if mode is None or g.getMode() == mode
+        ]
+        if len(indexed) == 0:
+            return []
+
+        if len(indexed) < num_games:
+            num_games = len(indexed)
+
+        return indexed[-num_games:]
 
     def selectGame(self, game_ind):
-        if len(self.games) < game_ind:
+        if game_ind < 1 or len(self.games) < game_ind:
             return None
 
         self.selected_game = self.games[-game_ind]
         return self.selected_game
 
-    def updateGame(self, result, map, hero, weight, season):
+    def updateGame(self, result, map, hero, weight, season, mode=None):
         if self.selected_game is None:
             return None
+
+        usage_affected = (result is not None or hero is not None
+                          or season is not None)
 
         if result is not None:
             self.selected_game.result = result
 
         if map is not None:
-            self.selected_game.map = map
+            self.selected_game.map = getMap(map)
+
+        if mode is not None and mode in COMP_MODES:
+            self.selected_game.mode = mode
 
         if hero is not None:
-            self._removeGameFromHeroUsage(self.selected_game)
-            if hero in HEROES:
-                self.selected_game.role = HEROES[hero]
-            else:
-                self.selected_game.role = 'Invalid hero: ' + hero
+            hero = getHero(hero)
             self.selected_game.heroes = [(hero, weight)]
-            self._addGameToHeroUsage(self.selected_game)
+
+        if hero is not None or mode is not None:
+            self.selected_game.updateRole()
 
         if season is not None:
             self.selected_game.season = season
+
+        if usage_affected:
+            self._calculateHeroUsage()
 
         return self.selected_game
 
@@ -1264,61 +1434,123 @@ class OverwatchTracker:
             return None
         return self.selected_game.role
 
+    def getSelectedRoleForAutocomplete(self):
+        if self.selected_game is None:
+            return None
+        if self.selected_game.isOpenQueue():
+            return None
+        return self.selected_game.role
+
+    # Comp Mode
+    def getCompMode(self):
+        mode = getattr(self, 'comp_mode', DEFAULT_COMP_MODE)
+        return mode if mode in COMP_MODES else DEFAULT_COMP_MODE
+
+    def updateCompMode(self, new_mode):
+        if new_mode not in COMP_MODES:
+            return False
+        mode_changed = (self.getCompMode() != new_mode)
+        self.comp_mode = new_mode
+        return mode_changed
+
     # Season
     def updateSeason(self, new_season):
         season_changed = (self.season != new_season)
         self.season = new_season
 
-        # When the season is changed, redo hero usage statistics, since we only care about last two seasons.
+        # When the season is changed, redo hero usage statistics, since we only care about last three seasons.
         if season_changed:
             self._calculateHeroUsage()
         return season_changed
 
     # Hero Usage
     # TODO Add a function to check that hero_usage is consistent (Sum should be total games in last k seasons, no values should be negative)
-    def getHeroUsage(self):
-        if self.hero_usage is None:
+    def getHeroUsage(self, mode=None):
+        if mode is not None:
+            hero_usage, _ = self._computeHeroUsage(mode=mode)
+            return hero_usage
+        if getattr(self, 'hero_usage', None) is None:
             self._calculateHeroUsage()
         return self.hero_usage
 
-    def getHeroUsageByResult(self):
-        if self.hero_usage_by_result is None:
+    def getHeroUsageByResult(self, mode=None):
+        if mode is not None:
+            _, hero_usage_by_result = self._computeHeroUsage(mode=mode)
+            return hero_usage_by_result
+        if getattr(self, 'hero_usage_by_result', None) is None:
             self._calculateHeroUsage()
         return self.hero_usage_by_result
 
-    def _calculateHeroUsage(self):
-        self.hero_usage = {}
-        self.hero_usage_by_result = {}
+    def _computeHeroUsage(self, mode=None):
+        hero_usage = {}
+        hero_usage_by_result = {}
+
+        if not self.games:
+            return hero_usage, hero_usage_by_result
 
         # Assumes that seasons are in an ascending order (seasons with larger numbers occur after seasons with lower numbers)
-        all_seasons = sorted(list(set([game.season for game in self.games] + [self.season])), reverse=True)
+        all_seasons = sorted(
+            list(set([getattr(game, 'season', 5) for game in self.games] + [self.season])),
+            reverse=True)
         lookback_seasons = 3
         # All games from include_season and onwards will be calculated.
-        include_season = all_seasons[lookback_seasons - 1] if len(all_seasons) >= lookback_seasons else all_seasons[-1]
+        include_season = all_seasons[lookback_seasons - 1] if len(
+            all_seasons) >= lookback_seasons else all_seasons[-1]
 
         for game in self.games:
             if not hasattr(game, 'season'):
                 game.season = 5
 
-            # Only consider games from the current season and previous 2 seasons.
-            # TODO - Consider the latest k seasons (sort seasons by num)
-            if game.season >= include_season:
+            if mode is not None and game.getMode() != mode:
                 continue
-            self._addGameToHeroUsage(game)
+
+            # Only consider games from the current season and previous 2 seasons.
+            if game.season < include_season:
+                continue
+
+            total_weight = sum(w for _, w in game.heroes)
+            if total_weight <= 0:
+                continue
+            for h, w in game.heroes:
+                if h not in hero_usage:
+                    hero_usage[h] = 0.0
+                    hero_usage_by_result[h] = {
+                        v: 0.0
+                        for v in OverwatchGame.RESULTS
+                    }
+                hero_usage[h] += w / total_weight
+                hero_usage_by_result[h][game.result] += w / total_weight
+
+        return hero_usage, hero_usage_by_result
+
+    def _calculateHeroUsage(self):
+        self.hero_usage, self.hero_usage_by_result = self._computeHeroUsage(
+            mode=None)
 
     def _removeGameFromHeroUsage(self, game):
+        if getattr(self, 'hero_usage', None) is None or getattr(
+                self, 'hero_usage_by_result', None) is None:
+            return
         total_weight = sum(w for _, w in game.heroes)
+        if total_weight <= 0:
+            return
         for h, w in game.heroes:
             if h in self.hero_usage:
                 self.hero_usage[h] -= w / total_weight
                 self.hero_usage_by_result[h][game.result] -= w / total_weight
 
-            if self.hero_usage[h] <= 0:
-                del self.hero_usage[h]
-                del self.hero_usage_by_result[h]
+                if self.hero_usage[h] <= 1e-9:
+                    del self.hero_usage[h]
+                    del self.hero_usage_by_result[h]
 
     def _addGameToHeroUsage(self, game):
+        if getattr(self, 'hero_usage', None) is None or getattr(
+                self, 'hero_usage_by_result', None) is None:
+            self.hero_usage = {}
+            self.hero_usage_by_result = {}
         total_weight = sum(w for _, w in game.heroes)
+        if total_weight <= 0:
+            return
         for h, w in game.heroes:
             if h not in self.hero_usage:
                 self.hero_usage[h] = 0.0
@@ -1457,23 +1689,66 @@ class OverwatchGame:
     DRAW = 'Draw'
     RESULTS = [WIN, LOSS, DRAW]
 
-    def __init__(self, result, map, hero, weight, season):
+    def __init__(self, result, map, hero, weight, season, mode=DEFAULT_COMP_MODE):
         self.result = result
 
         self.map = getMap(map)
 
         hero = getHero(hero)
-        self.role = HEROES[hero]
+        self.mode = mode if mode in COMP_MODES else DEFAULT_COMP_MODE
 
         self.season = season
 
         # List of two-ples of (hero, weight)
         self.heroes = [(hero, weight)]
+        self.role = self.computeRole()
 
         # Date is now deprecated!
         self.datetime = TU.now()
         self.date = self.datetime.date()
         logging.info('Created game with datetime: %s', str(self.datetime))
+
+    def getMode(self):
+        mode = getattr(self, 'mode', DEFAULT_COMP_MODE)
+        return mode if mode in COMP_MODES else DEFAULT_COMP_MODE
+
+    def isOpenQueue(self):
+        return self.getMode() in OPEN_QUEUE_MODES
+
+    def isRoleQueue(self):
+        return self.getMode() in ROLE_QUEUE_MODES
+
+    def computeRole(self):
+        if not getattr(self, 'heroes', None):
+            return getattr(self, 'role', None)
+
+        if self.isOpenQueue():
+            role_weights = {role: 0.0 for role in ROLES}
+            for hero, weight in self.heroes:
+                hero_role = HEROES.get(hero)
+                if hero_role in role_weights:
+                    role_weights[hero_role] += weight
+
+            # ROLES is [TANK, DPS, SUPPORT], so iterating in ROLES order and
+            # using strict > breaks ties in order: Tank, DPS, Support.
+            best_role = None
+            best_weight = 0.0
+            for role in ROLES:
+                w = round(role_weights[role], 9)
+                if w > best_weight:
+                    best_weight = w
+                    best_role = role
+            if best_role is not None:
+                return best_role
+
+        first_hero = self.heroes[0][0]
+        if first_hero in HEROES:
+            return HEROES[first_hero]
+        return 'Invalid hero: ' + first_hero
+
+    def updateRole(self):
+        self.role = self.computeRole()
+        return self.role
 
     def heroList(self):
         if len(self.heroes) == 0:
@@ -1490,8 +1765,8 @@ class OverwatchGame:
 
     def msgStr(self):
         # TODO format this message better
-        return '```\nMap    --> {}\nRole   --> {}\nResult --> {}\nHeroes --> {}\n```'.format(
-            self.map, self.role, self.result, self.heroList())
+        return '```\nMode   --> {}\nMap    --> {}\nRole   --> {}\nResult --> {}\nHeroes --> {}\n```'.format(
+            self.getMode(), self.map, self.role, self.result, self.heroList())
 
 
 class StadiumGame:
@@ -1775,7 +2050,7 @@ class WeeklyTracker:
         self.current_week = new_current_week
 
 class SingleWeek:
-    def __init__(self, goal, start, end = None, games = [], skipped = False):
+    def __init__(self, goal, start, end = None, games = None, skipped = False):
         # The goal number of games to play in a week.
         if isinstance(goal, int):
             goal = Goal(goal)
@@ -1787,7 +2062,7 @@ class SingleWeek:
         # The end time of the week. If None, then the week is on-going
         self.end = end
         # The list of Comp and Stadium games.
-        self.games = games
+        self.games = [] if games is None else games
         self.skipped = skipped
 
     def getCompGames(self):
