@@ -291,7 +291,8 @@ class OwTrackerDiscordCommands(app_commands.Group):
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
         percent='Percent of the map where this hero was played.',
-        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+        mode=
+        'Comp mode for this game. Carries over from your previous game today; required for the first game of the day.')
     @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_win(self,
@@ -300,13 +301,8 @@ class OwTrackerDiscordCommands(app_commands.Group):
                       hero: str,
                       percent: typing.Optional[float] = 1.0,
                       mode: typing.Optional[app_commands.Choice[str]] = None):
-        game_mode = self._resolve_mode_arg(interaction.user.id, mode)
-        await self._addGame(
-            interaction,
-            OverwatchGame(
-                OverwatchGame.WIN, map, hero, percent,
-                self.ow_tracker_manager.getSeason(interaction.user.id),
-                mode=game_mode))
+        await self._createAndAddGame(interaction, OverwatchGame.WIN, map, hero,
+                                     percent, mode)
 
     @app_commands.command(name='add-loss', description='Record lose')
     @app_commands.describe(
@@ -314,7 +310,8 @@ class OwTrackerDiscordCommands(app_commands.Group):
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
         percent='Percent of the map where this hero was played.',
-        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+        mode=
+        'Comp mode for this game. Carries over from your previous game today; required for the first game of the day.')
     @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_loss(self,
@@ -323,13 +320,8 @@ class OwTrackerDiscordCommands(app_commands.Group):
                        hero: str,
                        percent: typing.Optional[float] = 1.0,
                        mode: typing.Optional[app_commands.Choice[str]] = None):
-        game_mode = self._resolve_mode_arg(interaction.user.id, mode)
-        await self._addGame(
-            interaction,
-            OverwatchGame(
-                OverwatchGame.LOSS, map, hero, percent,
-                self.ow_tracker_manager.getSeason(interaction.user.id),
-                mode=game_mode))
+        await self._createAndAddGame(interaction, OverwatchGame.LOSS, map, hero,
+                                     percent, mode)
 
     @app_commands.command(name='add-draw', description='Record draw')
     @app_commands.describe(
@@ -337,7 +329,8 @@ class OwTrackerDiscordCommands(app_commands.Group):
         hero=
         'Main hero played on the map. (Use add-hero to add additional heroes to this game)',
         percent='Percent of the map where this hero was played.',
-        mode='Comp mode for this game. Defaults to your current mode (see update-mode).')
+        mode=
+        'Comp mode for this game. Carries over from your previous game today; required for the first game of the day.')
     @app_commands.choices(mode=MODE_CHOICES)
     @app_commands.autocomplete(map=map_autocomplete, hero=hero_autocomplete)
     async def add_draw(self,
@@ -346,11 +339,22 @@ class OwTrackerDiscordCommands(app_commands.Group):
                        hero: str,
                        percent: typing.Optional[float] = 1.0,
                        mode: typing.Optional[app_commands.Choice[str]] = None):
+        await self._createAndAddGame(interaction, OverwatchGame.DRAW, map, hero,
+                                     percent, mode)
+
+    async def _createAndAddGame(self, interaction, result, map, hero, percent,
+                                mode):
         game_mode = self._resolve_mode_arg(interaction.user.id, mode)
+        if game_mode is None:
+            await interaction.response.send_message(
+                'No comp mode is currently set for today. Please specify a mode when adding this game (or set one with update-mode).',
+                ephemeral=True)
+            return
+
         await self._addGame(
             interaction,
             OverwatchGame(
-                OverwatchGame.DRAW, map, hero, percent,
+                result, map, hero, percent,
                 self.ow_tracker_manager.getSeason(interaction.user.id),
                 mode=game_mode))
 
@@ -600,8 +604,12 @@ class OwTrackerDiscordCommands(app_commands.Group):
             self.ow_tracker_manager.updateCompMode(interaction.user.id,
                                                    mode_val)
 
-        message = 'Tracker will set new games to mode {}'.format(
-            self.ow_tracker_manager.getCompMode(interaction.user.id))
+        current_mode = self.ow_tracker_manager.getCompMode(interaction.user.id)
+        if current_mode is None:
+            message = 'No comp mode is currently set for today. Specify a mode on your next game or with update-mode.'
+        else:
+            message = 'Tracker will set new games to mode {}'.format(
+                current_mode)
         await interaction.response.send_message(message, ephemeral=True)
 
     @app_commands.command(
@@ -1043,7 +1051,7 @@ class OverwatchTrackerManager:
         # Migrate and sanitize trackers
         for _, owt in self.overwatch_trackers.items():
             if not hasattr(owt, 'comp_mode') or owt.comp_mode not in COMP_MODES:
-                owt.comp_mode = DEFAULT_COMP_MODE
+                owt.comp_mode = None
 
             for game in getattr(owt, 'games', None) or []:
                 if isinstance(game, OverwatchGame) and not hasattr(game, 'mode'):
@@ -1182,6 +1190,10 @@ class OverwatchTrackerManager:
 
     async def upateWeeklyChallenge(self):
         for user_id, tracker in self.overwatch_trackers.items():
+            # Reset daily carry-over comp mode so the user sets it at least once each new day.
+            if hasattr(tracker, 'clearCompMode'):
+                tracker.clearCompMode()
+
             weekly_tracker = tracker.getWeeklyTracker() 
             if weekly_tracker is None:
                 continue
@@ -1335,8 +1347,8 @@ class OverwatchTracker:
         # Season is shared between Regular comp + Stadium
         self.season = -1
 
-        # Default comp mode for new games (5v5 Role Queue by default)
-        self.comp_mode = DEFAULT_COMP_MODE
+        # Carry-over comp mode for new games (cleared daily, None until set)
+        self.comp_mode = None
 
         # Tracker for weekly goal of number of games.
         self.weekly_tracker = WeeklyTracker()
@@ -1345,6 +1357,7 @@ class OverwatchTracker:
     def addGame(self, overwatch_game):
         self.games.append(overwatch_game)
         self.selected_game = self.games[-1]
+        self.comp_mode = overwatch_game.getMode()
         if getattr(self, 'hero_usage', None) is None or getattr(
                 self, 'hero_usage_by_result', None) is None:
             self._calculateHeroUsage()
@@ -1413,6 +1426,8 @@ class OverwatchTracker:
 
         if mode is not None and mode in COMP_MODES:
             self.selected_game.mode = mode
+            if self.games and self.selected_game is self.games[-1]:
+                self.comp_mode = mode
 
         if hero is not None:
             hero = getHero(hero)
@@ -1443,15 +1458,22 @@ class OverwatchTracker:
 
     # Comp Mode
     def getCompMode(self):
-        mode = getattr(self, 'comp_mode', DEFAULT_COMP_MODE)
-        return mode if mode in COMP_MODES else DEFAULT_COMP_MODE
+        mode = getattr(self, 'comp_mode', None)
+        return mode if mode in COMP_MODES else None
 
     def updateCompMode(self, new_mode):
+        if new_mode is None:
+            mode_changed = (self.getCompMode() is not None)
+            self.comp_mode = None
+            return mode_changed
         if new_mode not in COMP_MODES:
             return False
         mode_changed = (self.getCompMode() != new_mode)
         self.comp_mode = new_mode
         return mode_changed
+
+    def clearCompMode(self):
+        self.comp_mode = None
 
     # Season
     def updateSeason(self, new_season):

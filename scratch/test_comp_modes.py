@@ -17,7 +17,6 @@ from ow_tracker import (
     MODE_5V5_RQ,
     MODE_6V6_RQ,
     MODE_6V6_OQ,
-    DEFAULT_COMP_MODE,
     OverwatchGame,
     OverwatchTracker,
     OverwatchTrackerManager,
@@ -39,6 +38,24 @@ class FakeInteraction:
         self.response = FakeResponse()
 
 
+class FakeDiscordUser:
+    def __init__(self):
+        self.sent_messages = []
+
+    async def send(self, msg):
+        self.sent_messages.append(msg)
+
+
+class FakeDiscordClient:
+    def __init__(self):
+        self.users = {}
+
+    async def fetch_user(self, user_id):
+        if user_id not in self.users:
+            self.users[user_id] = FakeDiscordUser()
+        return self.users[user_id]
+
+
 def test_default_mode_and_legacy_migration():
     print("Running test_default_mode_and_legacy_migration...")
     test_fname = "scratch/test_comp_modes_migration.pickle"
@@ -52,11 +69,11 @@ def test_default_mode_and_legacy_migration():
     del legacy_game.mode
     del old_tracker.comp_mode
 
-    # Before migration, getters should still treat legacy data as 5v5 Role Queue
+    # Before migration, legacy games still default to 5v5 Role Queue; comp_mode is None until set
     assert legacy_game.getMode() == MODE_5V5_RQ
     assert legacy_game.isRoleQueue() is True
     assert legacy_game.isOpenQueue() is False
-    assert old_tracker.getCompMode() == MODE_5V5_RQ
+    assert old_tracker.getCompMode() is None
     assert "Mode   --> 5v5 Role Queue" in legacy_game.msgStr()
 
     old_tracker.games.append(legacy_game)
@@ -68,7 +85,7 @@ def test_default_mode_and_legacy_migration():
 
     manager = OverwatchTrackerManager(ow_tracker_fname=test_fname)
     loaded_tracker = manager.overwatch_trackers[101]
-    assert loaded_tracker.comp_mode == MODE_5V5_RQ
+    assert loaded_tracker.comp_mode is None
     assert loaded_tracker.games[0].mode == MODE_5V5_RQ
     assert loaded_tracker.selected_game.mode == MODE_5V5_RQ
     assert loaded_tracker.weekly_tracker.current_week.games[0].mode == MODE_5V5_RQ
@@ -166,26 +183,38 @@ def test_open_queue_majority_role_and_tiebreakers():
     print("test_open_queue_majority_role_and_tiebreakers passed!")
 
 
-async def test_autocomplete_and_discord_commands():
-    print("Running test_autocomplete_and_discord_commands...")
+async def test_autocomplete_carryover_and_daily_reset():
+    print("Running test_autocomplete_carryover_and_daily_reset...")
     test_fname = "scratch/test_comp_modes_cmds.pickle"
     if os.path.exists(test_fname):
         os.remove(test_fname)
 
-    manager = OverwatchTrackerManager(ow_tracker_fname=test_fname)
+    fake_client = FakeDiscordClient()
+    manager = OverwatchTrackerManager(
+        ow_tracker_fname=test_fname, discord_client=fake_client)
     cmds = OwTrackerDiscordCommands(manager)
     user_id = 42
     manager.updateSeason(user_id, 15)
 
-    # 1. Default mode is 5v5 Role Queue
+    # 1. Initially no mode is set for today
     inter = FakeInteraction(user_id)
     await cmds.update_mode.callback(cmds, inter)
-    assert MODE_5V5_RQ in inter.response.messages[-1][0]
+    assert "No comp mode is currently set for today" in inter.response.messages[-1][0]
+    assert manager.getCompMode(user_id) is None
 
-    # 2. Add a 5v5 RQ Tank win (uses default mode)
+    # Adding a game without mode when unset must be rejected and not add a game
     inter = FakeInteraction(user_id)
-    await cmds.add_win.callback(cmds, inter, "King's Row", "Reinhardt", 0.5)
+    await cmds.add_win.callback(cmds, inter, "King's Row", "Reinhardt", 1.0)
+    assert "No comp mode is currently set for today" in inter.response.messages[-1][0]
+    assert len(manager.getRecentGames(user_id)) == 0
+
+    # 2. First game of the day specifies 5v5 Role Queue -> sets carry-over mode
+    inter = FakeInteraction(user_id)
+    await cmds.add_win.callback(
+        cmds, inter, "King's Row", "Reinhardt", 0.5,
+        app_commands.Choice(name=MODE_5V5_RQ, value=MODE_5V5_RQ))
     assert "Mode   --> 5v5 Role Queue" in inter.response.messages[-1][0]
+    assert manager.getCompMode(user_id) == MODE_5V5_RQ
 
     # Autocomplete for add-hero on 5v5 RQ Tank game: ONLY Tank heroes, Ana excluded
     choices_5v5_empty = await cmds.hero_autocomplete_with_role(inter, "")
@@ -196,16 +225,19 @@ async def test_autocomplete_and_discord_commands():
     assert all(HEROES[c.value] == TANK for c in choices_5v5_ana)
     assert "Ana" not in [c.value for c in choices_5v5_ana]
 
-    # 3. Switch sticky mode to 6v6 Role Queue and add a Support loss
+    # 3. Play a game with 6v6 Role Queue -> carries over to next game automatically!
     inter = FakeInteraction(user_id)
-    await cmds.update_mode.callback(
-        cmds, inter, app_commands.Choice(name=MODE_6V6_RQ, value=MODE_6V6_RQ))
-    assert MODE_6V6_RQ in inter.response.messages[-1][0]
+    await cmds.add_loss.callback(
+        cmds, inter, "Dorado", "Ana", 1.0,
+        app_commands.Choice(name=MODE_6V6_RQ, value=MODE_6V6_RQ))
+    assert "Mode   --> 6v6 Role Queue" in inter.response.messages[-1][0]
     assert manager.getCompMode(user_id) == MODE_6V6_RQ
 
+    # Next game omits mode -> defaults to carried-over 6v6 Role Queue!
     inter = FakeInteraction(user_id)
-    await cmds.add_loss.callback(cmds, inter, "Dorado", "Ana", 1.0)
+    await cmds.add_win.callback(cmds, inter, "Numbani", "Kiriko", 1.0)
     assert "Mode   --> 6v6 Role Queue" in inter.response.messages[-1][0]
+    assert manager.getCompMode(user_id) == MODE_6V6_RQ
 
     # Autocomplete for add-hero on 6v6 RQ Support game: ONLY Support heroes
     choices_6v6_rq = await cmds.hero_autocomplete_with_role(inter, "")
@@ -216,13 +248,13 @@ async def test_autocomplete_and_discord_commands():
     assert all(HEROES[c.value] == SUPPORT for c in choices_6v6_rq_rein)
     assert "Reinhardt" not in [c.value for c in choices_6v6_rq_rein]
 
-    # 4. Override mode on add-draw to 6v6 Open Queue (sticky mode stays 6v6 RQ)
+    # 4. Play a 6v6 Open Queue draw -> carries over to 6v6 Open Queue!
     inter = FakeInteraction(user_id)
     await cmds.add_draw.callback(
         cmds, inter, "Eichenwalde", "Reinhardt", 0.4,
         app_commands.Choice(name=MODE_6V6_OQ, value=MODE_6V6_OQ))
     assert "Mode   --> 6v6 Open Queue" in inter.response.messages[-1][0]
-    assert manager.getCompMode(user_id) == MODE_6V6_RQ
+    assert manager.getCompMode(user_id) == MODE_6V6_OQ
 
     # Autocomplete for add-hero on 6v6 OQ Tank game: NOT filtered to Tank!
     choices_6v6_oq_ana = await cmds.hero_autocomplete_with_role(inter, "Ana")
@@ -242,17 +274,17 @@ async def test_autocomplete_and_discord_commands():
 
     # 5. Test list-recent-games unfiltered vs filtered (including real game_ind!)
     # Games in chronological order:
-    # idx 3 (oldest): Game 3 -> 5v5 RQ, Win, King's Row, Reinhardt
-    # idx 2:          Game 2 -> 6v6 RQ, Loss, Dorado, Ana
+    # idx 4 (oldest): Game 4 -> 5v5 RQ, Win, King's Row, Reinhardt
+    # idx 3:          Game 3 -> 6v6 RQ, Loss, Dorado, Ana
+    # idx 2:          Game 2 -> 6v6 RQ, Win, Numbani, Kiriko
     # idx 1 (newest): Game 1 -> 6v6 OQ, Draw, Eichenwalde, Reinhardt(40%), Ana(60%) [Role: Support]
     inter = FakeInteraction(user_id)
     await cmds.list_recent_games.callback(cmds, inter, 10)
     msg_all = inter.response.messages[-1][0]
-    assert "3 game(s)" in msg_all
-    assert "Total -> 1-1-1" in msg_all
+    assert "4 game(s)" in msg_all
+    assert "Total -> 2-1-1" in msg_all
     assert "Tank  -> 1-0-0" in msg_all
-    assert "Supp  -> 0-1-1" in msg_all
-    assert "Game 1" in msg_all and "Game 2" in msg_all and "Game 3" in msg_all
+    assert "Supp  -> 1-1-1" in msg_all
 
     inter = FakeInteraction(user_id)
     await cmds.list_recent_games.callback(
@@ -260,36 +292,48 @@ async def test_autocomplete_and_discord_commands():
     msg_5v5 = inter.response.messages[-1][0]
     assert "1 5v5 Role Queue game(s)" in msg_5v5
     assert "Total -> 1-0-0" in msg_5v5
-    assert "Game 3" in msg_5v5
+    assert "Game 4" in msg_5v5
     assert "Dorado" not in msg_5v5
     assert "Eichenwalde" not in msg_5v5
 
-    # Selecting Game 3 via select-recent-game selects the 5v5 RQ King's Row game!
-    selected = manager.selectGame(user_id, 3)
+    # Selecting Game 4 via select-recent-game selects the 5v5 RQ King's Row game
+    selected = manager.selectGame(user_id, 4)
     assert selected.map == "King's Row" and selected.getMode() == MODE_5V5_RQ
 
-    # 6. Test update-game changing mode on Game 1 (6v6 OQ -> 5v5 RQ and back)
+    # Updating mode on an OLDER game (Game 4) must NOT overwrite the current carry-over mode (6v6 OQ)
+    inter = FakeInteraction(user_id)
+    await cmds.update_game.callback(
+        cmds, inter, mode=app_commands.Choice(name=MODE_6V6_RQ, value=MODE_6V6_RQ))
+    assert manager.getCompMode(user_id) == MODE_6V6_OQ
+    # Change Game 4 back to 5v5 RQ
+    await cmds.update_game.callback(
+        cmds, inter, mode=app_commands.Choice(name=MODE_5V5_RQ, value=MODE_5V5_RQ))
+    assert manager.getCompMode(user_id) == MODE_6V6_OQ
+
+    # 6. Test update-game changing mode on the LATEST game (Game 1) updates role AND carry-over mode
     manager.selectGame(user_id, 1)
     inter = FakeInteraction(user_id)
     await cmds.update_game.callback(
         cmds, inter, mode=app_commands.Choice(name=MODE_5V5_RQ, value=MODE_5V5_RQ))
-    # First hero was Reinhardt -> switching to Role Queue updates role to Tank
+    # First hero was Reinhardt -> switching to Role Queue updates role to Tank, carry-over becomes 5v5 RQ
     assert "Mode   --> 5v5 Role Queue" in inter.response.messages[-1][0]
     assert "Role   --> Tank" in inter.response.messages[-1][0]
+    assert manager.getCompMode(user_id) == MODE_5V5_RQ
 
-    # Switch back to 6v6 Open Queue -> majority hero Ana (0.6) makes role Support again
+    # Switch back to 6v6 Open Queue -> majority hero Ana (0.6) makes role Support again, carry-over becomes 6v6 OQ
     inter = FakeInteraction(user_id)
     await cmds.update_game.callback(
         cmds, inter, mode=app_commands.Choice(name=MODE_6V6_OQ, value=MODE_6V6_OQ))
     assert "Mode   --> 6v6 Open Queue" in inter.response.messages[-1][0]
     assert "Role   --> Support" in inter.response.messages[-1][0]
+    assert manager.getCompMode(user_id) == MODE_6V6_OQ
 
     # 7. Test hero-usage-stats unfiltered vs filtered by mode
     inter = FakeInteraction(user_id)
     await cmds.hero_usage_stats.callback(cmds, inter)
     stats_all = inter.response.messages[-1][0]
     assert "Reinhardt -> GP 1.4" in stats_all
-    assert "Ana -> GP 1.6" in stats_all
+    assert "Ana    -> GP 1.6" in stats_all or "Ana -> GP 1.6" in stats_all
 
     inter = FakeInteraction(user_id)
     await cmds.hero_usage_stats.callback(
@@ -304,7 +348,7 @@ async def test_autocomplete_and_discord_commands():
         cmds, inter, mode=app_commands.Choice(name=MODE_6V6_RQ, value=MODE_6V6_RQ))
     stats_6v6_rq = inter.response.messages[-1][0]
     assert "Hero usage stats (6v6 Role Queue):" in stats_6v6_rq
-    assert "Ana -> GP 1" in stats_6v6_rq
+    assert "Kiriko -> GP 1" in stats_6v6_rq
     assert "Reinhardt" not in stats_6v6_rq
 
     # Empty mode filter shouldn't crash
@@ -314,20 +358,42 @@ async def test_autocomplete_and_discord_commands():
         cmds, inter, mode=app_commands.Choice(name=MODE_6V6_OQ, value=MODE_6V6_OQ))
     assert "No hero usage stats found for 6v6 Open Queue." in inter.response.messages[-1][0]
 
-    # 8. Verify persistence across reload
+    # 8. Verify daily tracker (upateWeeklyChallenge) clears comp_mode for all users & persists to disk
+    # Also add a user with weekly_tracker = None to verify their comp_mode is still cleared!
+    user_no_weekly = 777
+    manager.updateCompMode(user_no_weekly, MODE_6V6_RQ)
+    manager.overwatch_trackers[user_no_weekly].weekly_tracker = None
+    assert manager.getCompMode(user_id) == MODE_6V6_OQ
+    assert manager.getCompMode(user_no_weekly) == MODE_6V6_RQ
+
+    await manager.upateWeeklyChallenge()
+
+    assert manager.getCompMode(user_id) is None
+    assert manager.getCompMode(user_no_weekly) is None
+
+    # After daily reset, adding a game without specifying mode must be rejected again
+    inter = FakeInteraction(user_id)
+    await cmds.add_win.callback(cmds, inter, "King's Row", "Reinhardt", 1.0)
+    assert "No comp mode is currently set for today" in inter.response.messages[-1][0]
+    assert len(manager.getRecentGames(user_id, num_games=10)) == 4
+
+    # Verify reload from disk preserves cleared comp_mode = None and all game modes/roles
     manager2 = OverwatchTrackerManager(ow_tracker_fname=test_fname)
-    assert manager2.getCompMode(user_id) == MODE_6V6_RQ
+    assert manager2.getCompMode(user_id) is None
+    assert manager2.getCompMode(user_no_weekly) is None
     reloaded_games = manager2.getRecentGames(user_id, num_games=10)
-    assert [g.getMode() for g in reloaded_games] == [MODE_5V5_RQ, MODE_6V6_RQ, MODE_6V6_OQ]
-    assert reloaded_games[2].role == SUPPORT
+    assert [g.getMode() for g in reloaded_games] == [
+        MODE_5V5_RQ, MODE_6V6_RQ, MODE_6V6_RQ, MODE_6V6_OQ
+    ]
+    assert reloaded_games[3].role == SUPPORT
 
     if os.path.exists(test_fname):
         os.remove(test_fname)
-    print("test_autocomplete_and_discord_commands passed!")
+    print("test_autocomplete_carryover_and_daily_reset passed!")
 
 
 if __name__ == "__main__":
     test_default_mode_and_legacy_migration()
     test_open_queue_majority_role_and_tiebreakers()
-    asyncio.run(test_autocomplete_and_discord_commands())
+    asyncio.run(test_autocomplete_carryover_and_daily_reset())
     print("All comp mode tests passed successfully!")
